@@ -177,8 +177,10 @@ def test_circular_mapping_matches_generic_for_short_requests(prompt_len):
 
 
 def test_circular_mapping_preserves_padding_and_empty_batch():
-    own_blocks = [5, 9]
-    per_req = [list(range(10)), list(range(12))]
+    # The last request is a padding request on the null block, which owns no
+    # tail block and must never be written.
+    own_blocks = [5, 9, 0]
+    per_req = [list(range(10)), list(range(12)), [0, 1]]
     padded_len = sum(len(p) for p in per_req) + 8
     positions, qsl, slot_mapping, num_actual, num_reqs = make_batch(
         per_req, padded_len=padded_len
@@ -187,7 +189,8 @@ def test_circular_mapping_preserves_padding_and_empty_batch():
 
     out = circular_tail_slots(slot_mapping, bt, qsl, positions, num_actual, num_reqs)
     assert out.shape == slot_mapping.shape
-    assert torch.equal(out[num_actual:], torch.full_like(out[num_actual:], -1))
+    pad_start = int(qsl[-2])
+    assert torch.equal(out[pad_start:], torch.full_like(out[pad_start:], -1))
 
     empty = circular_tail_slots(slot_mapping, bt, qsl, positions[:0], 0, num_reqs)
     assert torch.equal(empty, slot_mapping)
