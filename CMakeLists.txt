@@ -1504,11 +1504,12 @@ if(VLLM_GPU_LANG STREQUAL "HIP")
 
   # Build the Qwen4Exp fused QSA path only when the target set contains CDNA2.
   # Runtime contract checks still reject every architecture except gfx90a.
+  set(VLLM_ROCM_HAS_QSA_FUSED OFF)
   if(VLLM_GPU_ARCHES MATCHES "gfx90a")
+    set(VLLM_ROCM_HAS_QSA_FUSED ON)
     list(APPEND VLLM_ROCM_EXT_SRC
       "csrc/rocm/qwen4_exp/qsa_fused_project.cu"
       "csrc/rocm/qwen4_exp/qsa_fused_key_norm.cu")
-    list(APPEND VLLM_ROCM_EXT_FLAGS "-DVLLM_ROCM_QSA_FUSED")
   endif()
 
   # skinny_gemms*.cu are built on gfx9/gfx11 ISA (MFMA, dot2/dot4, legacy
@@ -1565,6 +1566,10 @@ if(VLLM_GPU_LANG STREQUAL "HIP")
     target_link_libraries(_rocm_C PRIVATE _rocm_C_skinny)
   else()
     target_compile_definitions(_rocm_C PRIVATE VLLM_SKIP_SKINNY_GEMMS)
+  endif()
+
+  if(VLLM_ROCM_HAS_QSA_FUSED)
+    target_compile_definitions(_rocm_C PRIVATE VLLM_ROCM_QSA_FUSED)
   endif()
 
   if(VLLM_ROCM_HAS_GFX1100)
