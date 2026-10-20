@@ -59,6 +59,12 @@ Test the real Qwen4Exp GGUF PLE descriptor and bounded row reads:
 
 The QSA test uses `~/mi210_lock`. The test does not use the tracked legacy QSA shared libraries.
 
+Run the IQ3_S 2,048-token prefill and 512-token generation benchmark:
+
+```bash
+~/mi210_lock --note cdna2-2k512 ./scripts/bench-iq3s-2k-512.sh
+```
+
 ## Release set
 
 A release has three wheels:
