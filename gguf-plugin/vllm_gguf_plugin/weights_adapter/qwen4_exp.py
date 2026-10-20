@@ -554,7 +554,8 @@ class Qwen4ExpGGUFAdapter(BaseGGUFWeightsAdapter):
                 f"PLE EOS mismatch: config={text_config.eos_token_id}, "
                 f"GGUF={descriptor.eos_token_id}"
             )
-        text_config._gguf_qwen4exp_ple = descriptor.to_dict()
+        text_config._vllm_qwen4exp_ple_backend = "gguf_file"
+        text_config._vllm_qwen4exp_ple_descriptor = descriptor.to_dict()
         if hasattr(patched, "text_config"):
             patched.text_config = text_config
         patched.architectures = ["Qwen4ExpForCausalLM"]
@@ -601,7 +602,7 @@ class Qwen4ExpGGUFAdapter(BaseGGUFWeightsAdapter):
             _transform_qwen4_weights(weights, model_config, mtp=False)
         )
         descriptor = PLETableDescriptor.from_dict(
-            model_config.hf_config.get_text_config()._gguf_qwen4exp_ple
+            model_config.hf_config.get_text_config()._vllm_qwen4exp_ple_descriptor
         )
         for layer in descriptor.layer_ids:
             prefix = f"model.layers.{layer}.ple.ple_embedding"

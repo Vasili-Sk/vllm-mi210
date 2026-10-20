@@ -44,6 +44,10 @@ from ..common.ngram_embedding import (
     Qwen4ExpPLEPinnedHostEmbedding,
 )
 from ..common.ple_mmap import PleMmapTable, Qwen4ExpPLEMmapEmbedding
+from ..ple_backend import (
+    Qwen4ExpPLEEmbeddingBackend,
+    create_ple_embedding_backend,
+)
 
 
 def _ple_mmap_enabled() -> bool:
@@ -313,24 +317,47 @@ class Qwen4ExpNGramEmbedding(nn.Module):
             embedding_prefix,
             getattr(config, "ple_embedding_dtype", None),
         )
-        engram_config = get_current_vllm_config().engram_config
-        if _ple_mmap_enabled():
-            embedding_cls = Qwen4ExpPLEMmapEmbedding
-        elif engram_config is not None and engram_config.cpu_offload:
-            embedding_cls = Qwen4ExpPLEPinnedHostEmbedding
-        else:
-            embedding_cls = Qwen4ExpPLEDeviceEmbedding
-        self.ngram_embedding = embedding_cls(
-            padded_vocab_size,
-            self.head_dim,
-            params_dtype=params_dtype,
-            padding_size=divisor,
-            prefix=embedding_prefix,
-            embedding_method=embedding_quant_method,
-            num_ngram_heads=self.ngram_heads,
-            max_total_tokens=max_total_tokens,
-            data_parallel_rank=data_parallel_rank,
+        external_backend = getattr(
+            config, "_vllm_qwen4exp_ple_backend", None
         )
+        if external_backend is not None:
+            descriptor = getattr(
+                config, "_vllm_qwen4exp_ple_descriptor", None
+            )
+            if not isinstance(descriptor, dict):
+                raise ValueError(
+                    "External Qwen4Exp PLE backend needs a descriptor"
+                )
+            self.ngram_embedding = create_ple_embedding_backend(
+                external_backend,
+                descriptor_value=descriptor,
+                vocab_size=padded_vocab_size,
+                embedding_dim=self.head_dim,
+                params_dtype=params_dtype,
+                expected_multipliers=multipliers,
+                expected_head_sizes=sizes,
+                expected_head_offsets=offsets,
+                expected_eos_token_id=self.eos_token_id,
+            )
+        else:
+            engram_config = get_current_vllm_config().engram_config
+            if _ple_mmap_enabled():
+                embedding_cls = Qwen4ExpPLEMmapEmbedding
+            elif engram_config is not None and engram_config.cpu_offload:
+                embedding_cls = Qwen4ExpPLEPinnedHostEmbedding
+            else:
+                embedding_cls = Qwen4ExpPLEDeviceEmbedding
+            self.ngram_embedding = embedding_cls(
+                padded_vocab_size,
+                self.head_dim,
+                params_dtype=params_dtype,
+                padding_size=divisor,
+                prefix=embedding_prefix,
+                embedding_method=embedding_quant_method,
+                num_ngram_heads=self.ngram_heads,
+                max_total_tokens=max_total_tokens,
+                data_parallel_rank=data_parallel_rank,
+            )
         logger.info(
             "Initialized AMD PLE embedding %s: quantization_method=%s, "
             "weight_dtype=%s, weight_device=%s, pinned=%s",
@@ -463,6 +490,11 @@ class Qwen4ExpNGramEmbedding(nn.Module):
         self, max_num_tokens: int, device: torch.device
     ) -> None:
         embedding = self.ngram_embedding
+        if isinstance(embedding, Qwen4ExpPLEEmbeddingBackend):
+            embedding.initialize_staging(
+                max_num_tokens, self.ngram_heads, self.head_dim, device
+            )
+            return
         if not isinstance(embedding, Qwen4ExpPLEMmapEmbedding):
             return
         self._mmap_staging = torch.zeros(
@@ -479,9 +511,15 @@ class Qwen4ExpNGramEmbedding(nn.Module):
         actual_tokens: int,
         padded_tokens: int,
     ) -> None:
+        embedding = self.ngram_embedding
+        if isinstance(embedding, Qwen4ExpPLEEmbeddingBackend):
+            ids = self.compute_ngram_ids(
+                input_ids[:actual_tokens], query_start_loc, ngram_context
+            )
+            embedding.prepare_rows(ids, actual_tokens, padded_tokens)
+            return
         if self._mmap_staging is None:
             raise RuntimeError("PLE mmap staging was not initialized")
-        embedding = self.ngram_embedding
         if not isinstance(embedding, Qwen4ExpPLEMmapEmbedding):
             raise RuntimeError("PLE mmap staging used with a non-mmap embedding")
         if actual_tokens:
@@ -493,6 +531,10 @@ class Qwen4ExpNGramEmbedding(nn.Module):
             self._mmap_staging[actual_tokens:padded_tokens].zero_()
 
     def prepare_dummy_mmap_rows(self, padded_tokens: int) -> None:
+        embedding = self.ngram_embedding
+        if isinstance(embedding, Qwen4ExpPLEEmbeddingBackend):
+            embedding.prepare_dummy_rows(padded_tokens)
+            return
         if self._mmap_staging is None:
             raise RuntimeError("PLE mmap staging was not initialized")
         self._mmap_staging[:padded_tokens].zero_()
@@ -503,7 +545,11 @@ class Qwen4ExpNGramEmbedding(nn.Module):
         query_start_loc: torch.Tensor,
         ngram_context: torch.Tensor,
     ) -> torch.Tensor:
-        if isinstance(self.ngram_embedding, Qwen4ExpPLEMmapEmbedding):
+        embedding = self.ngram_embedding
+        if isinstance(embedding, Qwen4ExpPLEEmbeddingBackend):
+            num_tokens = input_ids.reshape(-1).shape[0]
+            return embedding.staged_rows(num_tokens).flatten(-2)
+        if isinstance(embedding, Qwen4ExpPLEMmapEmbedding):
             if self._mmap_staging is None:
                 raise RuntimeError("PLE mmap requires Model Runner V2 staging")
             num_tokens = input_ids.reshape(-1).shape[0]
@@ -584,6 +630,10 @@ class Qwen4ExpNGramEmbedding(nn.Module):
                         f"expected {expected_shape}, got "
                         f"{tuple(loaded_weight.shape)}"
                     )
+                if isinstance(embedding, Qwen4ExpPLEEmbeddingBackend):
+                    raise RuntimeError(
+                        "External PLE backend rejects checkpoint shard materialization"
+                    )
                 if isinstance(embedding, Qwen4ExpPLEMmapEmbedding):
                     # Disk-backed table: validate the shard, then drop it. The
                     # rows are gathered from mmap at lookup time, so no copy is
@@ -614,6 +664,8 @@ class Qwen4ExpNGramEmbedding(nn.Module):
         if regular_weights:
             loaded.update(AutoWeightsLoader(self).load_weights(regular_weights))
         ngram_embedding = getattr(self, "ngram_embedding", None)
+        if isinstance(ngram_embedding, Qwen4ExpPLEEmbeddingBackend):
+            loaded.add("ngram_embedding.weight")
         if isinstance(ngram_embedding, Qwen4ExpPLEMmapEmbedding):
             table = ngram_embedding.mmap_table
             if table is not None:

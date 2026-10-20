@@ -43,6 +43,12 @@ Test installation and import of the combined wheel set:
 ./scripts/test-gguf-plugin-wheels.sh
 ```
 
+Test the real Qwen4Exp GGUF PLE descriptor and bounded row reads:
+
+```bash
+./scripts/test-qwen4exp-gguf-ple.sh
+```
+
 The QSA test uses `~/mi210_lock`. The test does not use the tracked legacy QSA shared libraries.
 
 ## Release set

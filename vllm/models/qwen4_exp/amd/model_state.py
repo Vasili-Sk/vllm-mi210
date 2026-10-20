@@ -14,6 +14,7 @@ from vllm.v1.worker.gpu.model_states.mamba_hybrid import MambaHybridModelState
 from vllm.v1.worker.gpu.states import RequestState
 
 from ..common.ple_mmap import Qwen4ExpPLEMmapEmbedding
+from ..ple_backend import Qwen4ExpPLEEmbeddingBackend
 from .ple_layer import Qwen4ExpNGramEmbedding
 
 
@@ -30,7 +31,7 @@ class Qwen4ExpModelState(MambaHybridModelState):
         super().__init__(vllm_config, model, encoder_cache, device)
         config = self.model_config.hf_text_config
         self.uses_ngram_embedding = bool(config.ple_layer_ids)
-        self._mmap_ple_modules: tuple[Qwen4ExpNGramEmbedding, ...] = ()
+        self._staged_ple_modules: tuple[Qwen4ExpNGramEmbedding, ...] = ()
         if not self.uses_ngram_embedding:
             self.ngram_context_len = 0
             self.ngram_eos_token_id = 0
@@ -65,13 +66,17 @@ class Qwen4ExpModelState(MambaHybridModelState):
             dtype=torch.int32,
             device=self.device,
         )
-        self._mmap_ple_modules = tuple(
+        staged_types = (
+            Qwen4ExpPLEMmapEmbedding,
+            Qwen4ExpPLEEmbeddingBackend,
+        )
+        self._staged_ple_modules = tuple(
             module
             for module in model.modules()
             if isinstance(module, Qwen4ExpNGramEmbedding)
-            and isinstance(module.ngram_embedding, Qwen4ExpPLEMmapEmbedding)
+            and isinstance(module.ngram_embedding, staged_types)
         )
-        for module in self._mmap_ple_modules:
+        for module in self._staged_ple_modules:
             module.initialize_mmap_staging(self.max_num_tokens, self.device)
 
     def _dummy_query_start_loc_and_context(
@@ -139,11 +144,11 @@ class Qwen4ExpModelState(MambaHybridModelState):
             query_start_loc=query_start_loc,
             ngram_context=ngram_context,
         )
-        if self._mmap_ple_modules:
+        if self._staged_ple_modules:
             actual_tokens = input_batch.num_tokens
             padded_tokens = input_batch.num_tokens_after_padding
             num_reqs = input_batch.num_reqs
-            for module in self._mmap_ple_modules:
+            for module in self._staged_ple_modules:
                 module.prepare_mmap_rows(
                     input_batch.input_ids[:actual_tokens],
                     query_start_loc[: num_reqs + 1],
@@ -169,7 +174,7 @@ class Qwen4ExpModelState(MambaHybridModelState):
             query_start_loc=query_start_loc,
             ngram_context=ngram_context,
         )
-        for module in self._mmap_ple_modules:
+        for module in self._staged_ple_modules:
             module.prepare_dummy_mmap_rows(num_tokens)
         return model_inputs
 
@@ -192,7 +197,7 @@ class Qwen4ExpModelState(MambaHybridModelState):
             query_start_loc=query_start_loc,
             ngram_context=ngram_context,
         )
-        for module in self._mmap_ple_modules:
+        for module in self._staged_ple_modules:
             module.prepare_dummy_mmap_rows(num_tokens)
         return model_inputs
 

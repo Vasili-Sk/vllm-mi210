@@ -29,9 +29,11 @@ import vllm
 import vllm_gguf_plugin
 import vllm_gguf_plugin._C_gguf
 from vllm_gguf_plugin.models.qwen4_exp import FileBackedPLETable
+from vllm_gguf_plugin.plugin import register
 from vllm_gguf_plugin.settings import Q2PackedKernelSettings
 from vllm_gguf_plugin.weights_adapter.qwen4_exp import Qwen4ExpGGUFAdapter
 
+register()
 assert int(gguf.GGMLQuantizationType.Q2_0) == 42
 assert hasattr(torch.ops, "_C_gguf")
 print("vllm", vllm.__version__)
