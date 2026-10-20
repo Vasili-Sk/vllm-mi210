@@ -9,7 +9,7 @@ This repository is the source tree for the combined CDNA2 release.
 - `csrc/rocm/qwen4_exp/` contains the integrated Qwen4Exp QSA kernels.
 - `gguf-plugin/` contains the GGUF plugin source.
 - `gguf-plugin/gguf-py/` contains the GGUF reader source that supports Swift `Q2_0` type 42.
-- `scripts/` contains the local build and wheel test commands.
+- `scripts/` contains the local build and benchmark commands.
 
 The build does not copy native libraries from an installed environment. It compiles the native code from this tree.
 
@@ -46,27 +46,7 @@ Create or update the static development environment without a wheel build:
 
 The development environment is `~/venvs/vllm-cdna2-dev`. The default update copies Python source only. Use `--native-core`, `--native-plugin`, or `--native-all` only after native source changes.
 
-## Test
-
-Test QSA operator registration and deterministic execution on the MI210:
-
-```bash
-./scripts/test-qsa-wheel.sh
-```
-
-Test installation and import of the combined wheel set:
-
-```bash
-./scripts/test-gguf-plugin-wheels.sh
-```
-
-Test the real Qwen4Exp GGUF PLE descriptor and bounded row reads:
-
-```bash
-./scripts/test-qwen4exp-gguf-ple.sh
-```
-
-The QSA test uses `~/mi210_lock`. The test does not use the tracked legacy QSA shared libraries.
+## Benchmark
 
 Run the IQ3_S 2,048-token prefill and 512-token generation benchmark:
 

@@ -4,7 +4,7 @@ set -euo pipefail
 
 ROOT=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
 TARGET=${TARGET:-$HOME/venvs/vllm-cdna2-base}
-BASE_VENV=${BASE_VENV:-$HOME/llama_build/davetha-vllm-venv-gguf}
+BASE_VENV=${BASE_VENV:-$HOME/venvs/vllm-cdna2-base}
 CORE_DIST=${CORE_DIST:-$HOME/scratch/vllm-cdna2-wheel/dist}
 PLUGIN_DIST=${PLUGIN_DIST:-$HOME/scratch/vllm-cdna2-gguf-wheel/dist}
 

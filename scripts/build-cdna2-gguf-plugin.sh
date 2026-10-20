@@ -5,7 +5,7 @@ set -euo pipefail
 ROOT=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
 PLUGIN="$ROOT/gguf-plugin"
 SCRATCH_ID=${1:-vllm-cdna2-gguf-wheel}
-BASE_VENV=${BASE_VENV:-$HOME/llama_build/davetha-vllm-venv-gguf}
+BASE_VENV=${BASE_VENV:-$HOME/venvs/vllm-cdna2-base}
 ROCM_PATH=${ROCM_PATH:-/opt/rocm-7.2.1}
 
 source "$HOME/scratch/env.sh" "$SCRATCH_ID" >/dev/null
