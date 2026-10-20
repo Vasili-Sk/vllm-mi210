@@ -158,6 +158,11 @@ class GGUFFilePLEEmbedding(Qwen4ExpPLEEmbeddingBackend):
             )
         return self._rows_device[:num_tokens]
 
+    def dequantize(
+        self, values: torch.Tensor, output_dtype: torch.dtype
+    ) -> torch.Tensor:
+        return values.to(dtype=output_dtype)
+
     def telemetry(self) -> dict[str, int | str]:
         values = self.table.telemetry()
         values.update(

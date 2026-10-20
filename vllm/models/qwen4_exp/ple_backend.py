@@ -42,6 +42,12 @@ class Qwen4ExpPLEEmbeddingBackend(nn.Module, ABC):
         """Return the prepared device rows."""
 
     @abstractmethod
+    def dequantize(
+        self, values: torch.Tensor, output_dtype: torch.dtype
+    ) -> torch.Tensor:
+        """Return decoded PLE rows in the requested model dtype."""
+
+    @abstractmethod
     def telemetry(self) -> dict[str, int | str]:
         """Return backend memory and input/output counters."""
 

@@ -3,7 +3,7 @@
 set -Eeuo pipefail
 
 ROOT=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
-VENV=${VENV:-$HOME/venvs/vllm-cdna2-base}
+VENV=${VENV:-$HOME/venvs/vllm-cdna2-dev}
 MODEL=${MODEL:-$HOME/llm/Swift-1.5-Qwen3.8-Flash-Next-GSQ-RCO-GGUF/IQ3_S/Swift-Qwen3.8-Flash-Next-GSQ-RCO-IQ3_S-00001-of-00002.gguf}
 TOKENIZER=${TOKENIZER:-$HOME/llm/Swift-1.5-Qwen3.8-Flash-Next-GGUF/tokenizer}
 PORT=${PORT:-1561}

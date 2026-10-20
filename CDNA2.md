@@ -37,6 +37,15 @@ Install the matched wheels into the stable base environment:
 
 The stable environment is `~/venvs/vllm-cdna2-base`. The installer records the source commit and wheel hashes in `CDNA2-MANIFEST.txt`.
 
+Create or update the static development environment without a wheel build:
+
+```bash
+./scripts/update-cdna2-dev-env.sh --recreate
+./scripts/update-cdna2-dev-env.sh
+```
+
+The development environment is `~/venvs/vllm-cdna2-dev`. The default update copies Python source only. Use `--native-core`, `--native-plugin`, or `--native-all` only after native source changes.
+
 ## Test
 
 Test QSA operator registration and deterministic execution on the MI210:
