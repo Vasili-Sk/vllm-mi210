@@ -312,11 +312,7 @@ class Qwen4ExpNGramEmbedding(nn.Module):
         if params_dtype is None:
             params_dtype = torch.get_default_dtype()
         embedding_prefix = f"{prefix}.ngram_embedding"
-        embedding_quant_method = Qwen4ExpPLEEmbeddingMethod.from_quant_config(
-            quant_config,
-            embedding_prefix,
-            getattr(config, "ple_embedding_dtype", None),
-        )
+        embedding_quant_method: Qwen4ExpPLEEmbeddingMethod | None = None
         external_backend = getattr(
             config, "_vllm_qwen4exp_ple_backend", None
         )
@@ -340,6 +336,11 @@ class Qwen4ExpNGramEmbedding(nn.Module):
                 expected_eos_token_id=self.eos_token_id,
             )
         else:
+            embedding_quant_method = Qwen4ExpPLEEmbeddingMethod.from_quant_config(
+                quant_config,
+                embedding_prefix,
+                getattr(config, "ple_embedding_dtype", None),
+            )
             engram_config = get_current_vllm_config().engram_config
             if _ple_mmap_enabled():
                 embedding_cls = Qwen4ExpPLEMmapEmbedding
@@ -362,7 +363,11 @@ class Qwen4ExpNGramEmbedding(nn.Module):
             "Initialized AMD PLE embedding %s: quantization_method=%s, "
             "weight_dtype=%s, weight_device=%s, pinned=%s",
             embedding_prefix,
-            type(embedding_quant_method).__name__,
+            type(
+                embedding_quant_method
+                if embedding_quant_method is not None
+                else self.ngram_embedding
+            ).__name__,
             self.ngram_embedding.weight.dtype,
             self.ngram_embedding.weight.device,
             self.ngram_embedding.weight.is_pinned(),
