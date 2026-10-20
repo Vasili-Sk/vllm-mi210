@@ -2217,6 +2217,53 @@ def wvSplitK(
     return torch.ops._rocm_C.wvSplitK(a, b, bias, cu_count)
 
 
+def qwen4_exp_qsa_project(
+    weight: torch.Tensor,
+    activation: torch.Tensor,
+    gamma: torch.Tensor,
+    position: torch.Tensor,
+    cache: torch.Tensor,
+) -> torch.Tensor:
+    return torch.ops._rocm_C.qwen4_exp_qsa_project(
+        weight, activation, gamma, position, cache
+    )
+
+
+def qwen4_exp_qsa_normalize_key(
+    value: torch.Tensor,
+    gamma: torch.Tensor,
+    position: torch.Tensor,
+    cache: torch.Tensor,
+) -> torch.Tensor:
+    return torch.ops._rocm_C.qwen4_exp_qsa_normalize_key(
+        value, gamma, position, cache
+    )
+
+
+if hasattr(torch.ops, "_rocm_C") and hasattr(
+    torch.ops._rocm_C, "qwen4_exp_qsa_project"
+):
+
+    @register_fake("_rocm_C::qwen4_exp_qsa_project")
+    def _qwen4_exp_qsa_project_fake(
+        weight: torch.Tensor,
+        activation: torch.Tensor,
+        gamma: torch.Tensor,
+        position: torch.Tensor,
+        cache: torch.Tensor,
+    ) -> torch.Tensor:
+        return activation.new_empty((640,))
+
+    @register_fake("_rocm_C::qwen4_exp_qsa_normalize_key")
+    def _qwen4_exp_qsa_normalize_key_fake(
+        value: torch.Tensor,
+        gamma: torch.Tensor,
+        position: torch.Tensor,
+        cache: torch.Tensor,
+    ) -> torch.Tensor:
+        return value.new_empty((128,))
+
+
 def wvSplitK_int4_g(
     weight: torch.Tensor,
     activation: torch.Tensor,

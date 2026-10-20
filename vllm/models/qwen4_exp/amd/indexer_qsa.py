@@ -25,6 +25,7 @@ from ..common.qsa_cache import (
     QSAKeyStateCache,
     canonical_qsa_rope_positions,
 )
+from .ops.qsa_fused import qsa_fused_normalize_key, qsa_fused_project
 
 
 def apply_qsa_rope(
@@ -154,6 +155,10 @@ class QSAIndexer(nn.Module):
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Project replicated Q/K, normalize+rotate Q, and preserve raw K."""
 
+        fused = qsa_fused_project(self, hidden_states, positions)
+        if fused is not None:
+            return fused
+
         qk, _ = self.index_qk_proj(hidden_states)
         q_raw, token_k = qk.split(
             (
@@ -176,6 +181,12 @@ class QSAIndexer(nn.Module):
         first_rope_positions: torch.Tensor,
     ) -> torch.Tensor:
         """Normalize pooled K and apply the first token's exact group position."""
+
+        fused = qsa_fused_normalize_key(
+            self, compressed_keys, first_rope_positions
+        )
+        if fused is not None:
+            return fused
 
         keys = compressed_keys.reshape(-1, self.index_head_dim)
         keys = apply_qsa_rmsnorm(self.k_layernorm, keys).reshape(

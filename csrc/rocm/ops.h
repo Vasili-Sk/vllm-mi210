@@ -24,6 +24,17 @@ void wvSplitKQ(const at::Tensor& in_a, const at::Tensor& in_b,
                const at::Tensor& scale_a, const at::Tensor& scale_b,
                const int64_t CuCount);
 
+#ifdef VLLM_ROCM_QSA_FUSED
+torch::Tensor qwen4_exp_qsa_project(
+    const torch::Tensor& weight, const torch::Tensor& activation,
+    const torch::Tensor& gamma, const torch::Tensor& position,
+    const torch::Tensor& cache);
+
+torch::Tensor qwen4_exp_qsa_normalize_key(
+    const torch::Tensor& input, const torch::Tensor& gamma,
+    const torch::Tensor& position, const torch::Tensor& cache);
+#endif
+
 torch::Tensor gptq_gemm_rdna3(torch::Tensor a, torch::Tensor b_q_weight,
                               torch::Tensor b_qzeros, torch::Tensor b_scales,
                               torch::Tensor b_g_idx, bool use_v2_format);

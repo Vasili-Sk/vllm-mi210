@@ -52,6 +52,20 @@ TORCH_LIBRARY_EXPAND(TORCH_EXTENSION_NAME, rocm_ops) {
   rocm_ops.impl("wvSplitKQ", torch::kCUDA, &wvSplitKQ);
 #endif  // VLLM_SKIP_SKINNY_GEMMS
 
+#ifdef VLLM_ROCM_QSA_FUSED
+  rocm_ops.def(
+      "qwen4_exp_qsa_project(Tensor weight, Tensor activation, Tensor gamma, "
+      "Tensor position, Tensor cache) -> Tensor");
+  rocm_ops.impl("qwen4_exp_qsa_project", torch::kCUDA,
+                &qwen4_exp_qsa_project);
+
+  rocm_ops.def(
+      "qwen4_exp_qsa_normalize_key(Tensor input, Tensor gamma, "
+      "Tensor position, Tensor cache) -> Tensor");
+  rocm_ops.impl("qwen4_exp_qsa_normalize_key", torch::kCUDA,
+                &qwen4_exp_qsa_normalize_key);
+#endif
+
 #ifdef VLLM_ROCM_GFX1100
   // W4A16 GPTQ kernels for AMD RDNA3 (gfx1100).
   rocm_ops.def(
