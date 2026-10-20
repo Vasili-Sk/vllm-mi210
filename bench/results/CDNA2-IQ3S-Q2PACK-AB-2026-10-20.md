@@ -32,11 +32,19 @@ The OFF arm set `VLLM_GGUF_MOE_Q2_PACK=0`. The ON arm set `VLLM_GGUF_MOE_Q2_PACK
 
 The packed path gained 0.454 tok/s. It did not restore the earlier 39 tok/s result.
 
-The ON arm remained 6.766% below the accepted 39.593 tok/s comparison result. The historical Phase 15 pool was 39.099 tok/s.
+The ON arm remained 6.766% below the unverified 39.593 tok/s historical observation. The unverified historical Phase 15 pool was 39.099 tok/s.
+
+## Evidence status
+
+No historical 39 tok/s end-to-end result received an independent verifier review.
+
+The Phase 15 39.077–39.151 tok/s run states that no separate verifier was used. The IQ4_NL-W2 report states `READY FOR INDEPENDENT VERIFICATION` and says that no verifier reran the package.
+
+The C180 39.488 tok/s result is excluded. The two earlier observations do not depend on C180. They predate C180. C180 instead used the IQ4_NL-W2 overlay as its baseline.
 
 ## Verdict
 
-`VLLM_GGUF_MOE_Q2_PACK=1` helps this build. It explains only part of the decode difference. Keep the result as a positive lead. Do not attribute the remaining gap to Q2_0 packing.
+`VLLM_GGUF_MOE_Q2_PACK=1` helps this build. It explains only part of the difference from the unverified historical observations. Keep the result as a positive lead. Do not attribute the remaining gap to Q2_0 packing.
 
 This was a descriptive two-process A/B. It was not a randomized multi-process acceptance test. No separate verifier was used.
 
