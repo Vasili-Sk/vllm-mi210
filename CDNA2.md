@@ -29,6 +29,14 @@ Build the GGUF reader and GGUF plugin wheels:
 
 The scripts write all wheels and temporary build data under `~/scratch/`. They remove generated build directories from the source tree.
 
+Install the matched wheels into the stable base environment:
+
+```bash
+./scripts/install-cdna2-base.sh
+```
+
+The stable environment is `~/venvs/vllm-cdna2-base`. The installer records the source commit and wheel hashes in `CDNA2-MANIFEST.txt`.
+
 ## Test
 
 Test QSA operator registration and deterministic execution on the MI210:
