@@ -12,6 +12,7 @@ from ..gemm.utils import (
     GGML_TYPE_IQ3_XXS,
     GGML_TYPE_IQ4_NL,
     GGML_TYPE_IQ4_XS,
+    GGML_TYPE_Q2_0,
     GGML_TYPE_Q2_K,
     GGML_TYPE_Q3_K,
     GGML_TYPE_Q4_0,
@@ -43,6 +44,7 @@ from .k_quant import (
     ggml_moe_q6_k_triton,
 )
 from .standard_quant import (
+    ggml_moe_q2_0_triton,
     ggml_moe_q4_0_triton,
     ggml_moe_q4_1_triton,
     ggml_moe_q5_0_triton,
@@ -62,6 +64,7 @@ TRITON_MOE_SUPPORTED_TYPES = frozenset(
         GGML_TYPE_IQ3_XXS,
         GGML_TYPE_IQ4_NL,
         GGML_TYPE_IQ4_XS,
+        GGML_TYPE_Q2_0,
         GGML_TYPE_Q4_0,
         GGML_TYPE_Q4_1,
         GGML_TYPE_Q5_0,
@@ -86,6 +89,7 @@ TRITON_MOE_DISPATCH = {
     GGML_TYPE_IQ3_XXS: ggml_moe_iq3_xxs_triton,
     GGML_TYPE_IQ4_NL: ggml_moe_iq4_nl_triton,
     GGML_TYPE_IQ4_XS: ggml_moe_iq4_xs_triton,
+    GGML_TYPE_Q2_0: ggml_moe_q2_0_triton,
     GGML_TYPE_Q4_0: ggml_moe_q4_0_triton,
     GGML_TYPE_Q4_1: ggml_moe_q4_1_triton,
     GGML_TYPE_Q5_0: ggml_moe_q5_0_triton,

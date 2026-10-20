@@ -6,6 +6,7 @@ import torch
 import triton
 import triton.language as tl
 
+from ...settings import boolean_setting, prefill_w2_block_m
 from ..gemm.utils import (
     BLOCK_BYTES_BY_TYPE,
     BLOCK_QK_BY_TYPE,
@@ -18,6 +19,7 @@ from ..gemm.utils import (
     GGML_TYPE_IQ3_XXS,
     GGML_TYPE_IQ4_NL,
     GGML_TYPE_IQ4_XS,
+    GGML_TYPE_Q2_0,
     GGML_TYPE_Q2_K,
     GGML_TYPE_Q3_K,
     GGML_TYPE_Q4_0,
@@ -36,6 +38,7 @@ from ..gemm.utils import (
 
 TRITON_FUSED_MOE_SUPPORTED_TYPES = frozenset(
     {
+        GGML_TYPE_Q2_0,
         GGML_TYPE_Q4_0,
         GGML_TYPE_Q4_1,
         GGML_TYPE_Q5_0,
@@ -69,16 +72,85 @@ TRITON_MOE_BLOCK_M_BY_TYPE: dict[int, int] = {
 }
 
 
-def get_triton_moe_block_m(quant_type: int) -> int:
+# IQ4_NL and Q2_0 are the exact GSQ routed W2 types. The opt-in changes
+# their prefill tile only. W1 and decode keep their original four-route tile.
+_GSQ_PREFILL_W2_TYPES = frozenset({GGML_TYPE_IQ4_NL, GGML_TYPE_Q2_0})
+
+
+# Q2_0 MoE slabs exist in two mutually exclusive byte layouts:
+#   "interleaved" - the GGUF on-disk form, 18 bytes per 64 values
+#                   ([scales:2][qs:16]), read by the shipped kernels and by the
+#                   native MoE vector kernel.
+#   "planes"      - the aligned packed form written by the opt-in Q2_0 repack:
+#                   a 16-byte quant plane plus a scale plane, in the same byte
+#                   count, with the tensor re-pointed at it.
+# A kernel must never read a slab in a layout it does not own. The repack keeps
+# shape and strides, so a shape check cannot tell the two apart; the layout is
+# recorded on the tensor object and every consumer asserts it.
+Q2_LAYOUT_ATTR = "_gguf_q2_byte_layout"
+Q2_LAYOUT_INTERLEAVED = "interleaved"
+Q2_LAYOUT_PLANES = "planes"
+
+
+def moe_output_buffer(
+    shape: tuple[int, ...], dtype: torch.dtype, device: torch.device
+) -> torch.Tensor:
+    """Allocate a fused-MoE output buffer.
+
+    The MoE kernels store every valid (route, row) element, so the buffer needs
+    no zero fill. A zero fill is one extra kernel launch per call. Keep the old
+    behaviour behind VLLM_GSQ_NO_REDUNDANT_ZEROS=0 for a matched A/B.
+    """
+    if not boolean_setting(
+        "VLLM_GGUF_NO_REDUNDANT_ZEROS",
+        True,
+        legacy_name="VLLM_GSQ_NO_REDUNDANT_ZEROS",
+    ):
+        return torch.zeros(shape, dtype=dtype, device=device)
+    return torch.empty(shape, dtype=dtype, device=device)
+
+
+def q2_0_weight_layout(weight: torch.Tensor) -> str:
+    """Byte layout a Q2_0 MoE slab is currently stored in."""
+    return getattr(weight, Q2_LAYOUT_ATTR, Q2_LAYOUT_INTERLEAVED)
+
+
+def require_q2_0_layout(
+    weight: torch.Tensor, layout: str, consumer: str
+) -> None:
+    """Fail loudly when a Q2_0 slab is not in the layout a consumer reads."""
+    found = q2_0_weight_layout(weight)
+    if found != layout:
+        raise RuntimeError(
+            f"{consumer} reads Q2_0 MoE weights in the '{layout}' byte layout, "
+            f"but this slab is stored in the '{found}' layout. Enable every "
+            "Q2_0 consumer of one layout together, or disable the repack "
+            "(VLLM_GGUF_MOE_Q2_PACK) for this run."
+        )
+
+
+def get_triton_moe_block_m(quant_type: int, tokens: int | None = None) -> int:
+    block_m = prefill_w2_block_m()
+    if tokens is not None and tokens > 64 and quant_type in _GSQ_PREFILL_W2_TYPES:
+        return block_m
     return TRITON_MOE_BLOCK_M_BY_TYPE.get(quant_type, TRITON_FUSED_MOE_BLOCK_M)
 
 
 @triton.jit
 def load_moe_token_info(
-    sorted_token_ids_ptr, pid_m, top_k, num_valid_tokens, BLOCK_M: tl.constexpr
+    sorted_token_ids_ptr,
+    pid_m,
+    top_k,
+    num_valid_tokens,
+    num_sorted,
+    BLOCK_M: tl.constexpr,
 ):
     offs_block = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
-    offs_output = tl.load(sorted_token_ids_ptr + offs_block).to(tl.int64)
+    offs_output = tl.load(
+        sorted_token_ids_ptr + offs_block,
+        mask=offs_block < num_sorted,
+        other=-1,
+    ).to(tl.int64)
     token_mask = (offs_output >= 0) & (offs_output < num_valid_tokens)
     offs_token = tl.where(token_mask, offs_output // top_k, 0)
     return offs_output, offs_token, token_mask
@@ -150,7 +222,14 @@ def _validate_args(
     quant_type: int,
     block_m: int = TRITON_FUSED_MOE_BLOCK_M,
 ) -> tuple[
-    torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, int, int
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    int,
+    int,
+    int,
 ]:
     if quant_type not in TRITON_FUSED_MOE_SUPPORTED_TYPES:
         raise ValueError(f"Unsupported Triton fused MoE quant type: {quant_type}")
@@ -208,17 +287,6 @@ def _validate_args(
             f"sorted_token_ids.numel()={actual_token_ids_len}, "
             f"expert_ids.numel()*block_m={expected_token_ids_len}"
         )
-    # Pad sorted_token_ids to match expert_ids.numel() * block_m if needed.
-    # moe_align_block_size may not produce a perfect multiple for block_m > 4.
-    if actual_token_ids_len < expected_token_ids_len:
-        pad = torch.full(
-            (expected_token_ids_len - actual_token_ids_len,),
-            -1,
-            dtype=sorted_token_ids.dtype,
-            device=sorted_token_ids.device,
-        )
-        sorted_token_ids = torch.cat([sorted_token_ids, pad])
-
     return (
         W.contiguous(),
         X.contiguous(),
@@ -227,6 +295,7 @@ def _validate_args(
         num_tokens_post_padded.contiguous(),
         num_k_blocks,
         tokens * top_k,
+        actual_token_ids_len,
     )
 
 
@@ -242,12 +311,14 @@ def run_triton_fused_moe_kernel(
     tokens: int,
     quant_type: int,
     extra_args: tuple = (),
-    block_m: int = TRITON_FUSED_MOE_BLOCK_M,
+    block_m: int | None = None,
     block_n: int = TRITON_FUSED_MOE_BLOCK_N,
     block_k_blocks: int = TRITON_FUSED_MOE_BLOCK_K_BLOCKS,
     num_warps: int = TRITON_NUM_WARPS,
     num_stages: int = TRITON_NUM_STAGES,
 ) -> torch.Tensor:
+    if block_m is None:
+        block_m = get_triton_moe_block_m(quant_type, tokens)
     (
         W,
         X,
@@ -256,6 +327,7 @@ def run_triton_fused_moe_kernel(
         num_tokens_post_padded,
         num_k_blocks,
         num_valid_tokens,
+        num_sorted,
     ) = _validate_args(
         W,
         X,
@@ -269,8 +341,14 @@ def run_triton_fused_moe_kernel(
         block_m,
     )
 
-    out = torch.zeros((num_valid_tokens, row), device=X.device, dtype=X.dtype)
+    out = moe_output_buffer(
+        (num_valid_tokens, row), X.dtype, X.device
+    )
 
+    # Device-side guard: every kernel skips blocks at or beyond
+    # num_tokens_post_padded before loading sorted/expert metadata, so
+    # uninitialized tails from a graph-private pool are never read.
+    # The sorted-id load is additionally bounded by num_sorted.
     # Use expert_ids.shape[0] (CPU-known) for grid sizing instead of
     # num_tokens_post_padded.item() to avoid GPU→CPU sync during CUDA graph
     # capture. The kernel safely handles extra blocks via expert < 0 checks
@@ -297,6 +375,7 @@ def run_triton_fused_moe_kernel(
         W.stride(2),
         out.stride(0),
         out.stride(1),
+        num_sorted,
         *extra_args,
         BLOCK_M=block_m,
         BLOCK_N=block_n,

@@ -14,6 +14,7 @@ from .k_quant.q3_k import ggml_gemm_q3_k_triton
 from .k_quant.q4_k import ggml_gemm_q4_k_triton
 from .k_quant.q5_k import ggml_gemm_q5_k_triton
 from .k_quant.q6_k import ggml_gemm_q6_k_triton
+from .standard_quant.q2_0 import ggml_gemm_q2_0_triton
 from .standard_quant.q4_0 import ggml_gemm_q4_0_triton
 from .standard_quant.q4_1 import ggml_gemm_q4_1_triton
 from .standard_quant.q5_0 import ggml_gemm_q5_0_triton
@@ -30,6 +31,7 @@ from .utils import (
     GGML_TYPE_IQ3_XXS,
     GGML_TYPE_IQ4_NL,
     GGML_TYPE_IQ4_XS,
+    GGML_TYPE_Q2_0,
     GGML_TYPE_Q2_K,
     GGML_TYPE_Q3_K,
     GGML_TYPE_Q4_0,
@@ -57,6 +59,7 @@ def ggml_mul_mat_a8_triton(
         GGML_TYPE_IQ3_XXS: ggml_gemm_iq3_xxs_triton,
         GGML_TYPE_IQ4_NL: ggml_gemm_iq4_nl_triton,
         GGML_TYPE_IQ4_XS: ggml_gemm_iq4_xs_triton,
+        GGML_TYPE_Q2_0: ggml_gemm_q2_0_triton,
         GGML_TYPE_Q2_K: ggml_gemm_q2_k_triton,
         GGML_TYPE_Q3_K: ggml_gemm_q3_k_triton,
         GGML_TYPE_Q4_0: ggml_gemm_q4_0_triton,

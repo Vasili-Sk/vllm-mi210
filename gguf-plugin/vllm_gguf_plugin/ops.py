@@ -1,12 +1,16 @@
 # SPDX-License-Identifier: Apache-2.0
 
-import os
-
 import torch
 
+from .settings import boolean_setting
 from .triton.dequantize.interface import ggml_dequantize_triton
 from .triton.fused_moe.interface import ggml_moe_a8_triton
-from .triton.fused_moe.utils import get_triton_moe_block_m
+from .triton.fused_moe.utils import (
+    Q2_LAYOUT_INTERLEAVED,
+    get_triton_moe_block_m,
+    require_q2_0_layout,
+)
+from .triton.gemm.utils import GGML_TYPE_Q2_0
 from .triton.gemm.interface import ggml_mul_mat_a8_triton
 from .triton.gemm.utils import (
     GGML_TYPE_IQ1_M,
@@ -36,7 +40,7 @@ except ImportError:
     from torch.library import impl_abstract as register_fake
 
 # Backend selection: use CUDA kernels by default, unless explicitly disabled.
-_USE_CUDA = os.environ.get("VLLM_GGUF_USE_CUDA", "1") == "1"
+_USE_CUDA = boolean_setting("VLLM_GGUF_USE_CUDA", True)
 
 # Try importing CUDA extension
 try:
@@ -220,6 +224,10 @@ def ggml_moe_a8(
     tokens: int,
 ) -> torch.Tensor:
     if _cuda_gemm_kernel_available("ggml_moe_a8", quant_type):
+        if int(quant_type) == GGML_TYPE_Q2_0:
+            require_q2_0_layout(
+                W, Q2_LAYOUT_INTERLEAVED, "ggml_moe_a8 native grouped kernel"
+            )
         return torch.ops._C_gguf.ggml_moe_a8(
             X,
             W,
@@ -254,6 +262,20 @@ def ggml_moe_a8_vec(
     tokens: int,
 ) -> torch.Tensor:
     if _cuda_kernel_available("ggml_moe_a8_vec", quant_type):
+        if int(quant_type) == GGML_TYPE_Q2_0:
+            # The native Q2_0 vector kernel expands the 18-byte interleaved
+            # block in registers. It cannot read aligned planes.
+            require_q2_0_layout(
+                W, Q2_LAYOUT_INTERLEAVED, "moe_vec_q native Q2_0 kernel"
+            )
+        if boolean_setting(
+            "VLLM_GGUF_MOE_CLAMP_IDS",
+            False,
+            legacy_name="VLLM_GSQ_MOE_CLAMP_IDS",
+        ):
+            # Graph mode: -1 marks dummy/padded routes. The native
+            # vec kernel has no sentinel guard, so remap them to 0.
+            topk_ids = topk_ids.clamp_min(0)
         return torch.ops._C_gguf.ggml_moe_a8_vec(
             X, W, topk_ids, top_k, quant_type, row, tokens
         )
@@ -276,10 +298,10 @@ def ggml_moe_a8_vec(
     )
 
 
-def ggml_moe_get_block_size(quant_type: int) -> int:
+def ggml_moe_get_block_size(quant_type: int, tokens: int | None = None) -> int:
     if _cuda_gemm_kernel_available("ggml_moe_get_block_size", quant_type):
         return torch.ops._C_gguf.ggml_moe_get_block_size(quant_type)
-    return get_triton_moe_block_m(quant_type)
+    return get_triton_moe_block_m(quant_type, tokens)
 
 
 def moe_sum(input: torch.Tensor, output: torch.Tensor) -> None:

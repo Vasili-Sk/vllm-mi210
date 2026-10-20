@@ -9,8 +9,11 @@ from vllm.distributed import (
     get_tensor_model_parallel_world_size,
 )
 from vllm.model_executor.layers.fused_moe import RoutedExperts
+from vllm.model_executor.layers.linear import ReplicatedLinear
 from vllm.model_executor.layers.vocab_parallel_embedding import VocabParallelEmbedding
 from vllm.model_executor.parameter import BasevLLMParameter
+
+from ..triton.fused_moe.utils import Q2_LAYOUT_PLANES, q2_0_weight_layout
 
 
 def _clone_loaded_weight(loaded_weight: torch.Tensor) -> torch.Tensor:
@@ -19,15 +22,86 @@ def _clone_loaded_weight(loaded_weight: torch.Tensor) -> torch.Tensor:
     return loaded_weight.detach().clone()
 
 
+def _load_gguf_replicated_weight(
+    layer: ReplicatedLinear,
+    param: Parameter | UninitializedParameter,
+    loaded_weight: torch.Tensor,
+) -> None:
+    """Load one complete GGUF weight without changing its packed bytes."""
+    store = getattr(param, "_store", None)
+    if store is None:
+        raise TypeError("GGUF ReplicatedLinear requires a GGUF weight parameter")
+
+    logical_shape = tuple(getattr(param, "tensor_shape", ()))
+    if len(logical_shape) != 2:
+        raise ValueError(
+            "GGUF ReplicatedLinear requires a two-dimensional logical shape, "
+            f"got {logical_shape}"
+        )
+
+    weight_type_param = getattr(layer, "weight_type", None)
+    if weight_type_param is None or not hasattr(weight_type_param, "weight_type"):
+        raise TypeError("GGUF ReplicatedLinear requires a weight_type parameter")
+    weight_type = int(weight_type_param.weight_type)
+    try:
+        quant_type = gguf.GGMLQuantizationType(weight_type)
+        block_size, type_size = gguf.GGML_QUANT_SIZES[quant_type]
+    except (KeyError, ValueError) as error:
+        raise ValueError(
+            f"Unknown GGUF ReplicatedLinear weight type {weight_type}"
+        ) from error
+
+    unquantized_types = {
+        gguf.GGMLQuantizationType.F32,
+        gguf.GGMLQuantizationType.F16,
+        gguf.GGMLQuantizationType.BF16,
+    }
+    if quant_type in unquantized_types:
+        expected_shape = logical_shape
+        valid_dtypes = {torch.float32, torch.float16, torch.bfloat16}
+        if loaded_weight.dtype not in valid_dtypes:
+            raise TypeError(
+                "GGUF ReplicatedLinear unquantized weight must use a floating "
+                f"dtype, got {loaded_weight.dtype}"
+            )
+    else:
+        logical_input_size = logical_shape[1]
+        if logical_input_size % block_size:
+            raise ValueError(
+                "GGUF ReplicatedLinear logical input size must align to its "
+                f"quantization block: {logical_input_size} % {block_size}"
+            )
+        expected_shape = (
+            logical_shape[0],
+            logical_input_size // block_size * type_size,
+        )
+        if loaded_weight.dtype != torch.uint8:
+            raise TypeError(
+                "GGUF ReplicatedLinear packed weight must use torch.uint8, "
+                f"got {loaded_weight.dtype}"
+            )
+
+    physical_shape = tuple(loaded_weight.shape)
+    if physical_shape != expected_shape:
+        raise ValueError(
+            "GGUF ReplicatedLinear packed shape mismatch: "
+            f"expected {expected_shape} for logical shape {logical_shape} and "
+            f"{quant_type.name}, got {physical_shape}"
+        )
+    store(loaded_weight)
+
+
 def _resolve_gguf_weight_loader(
     layer: torch.nn.Module,
     fallback_weight_loader=None,
 ):
-    return (
-        layer.weight_loader_v2
-        if hasattr(layer, "weight_loader_v2")
-        else fallback_weight_loader
-    )
+    if hasattr(layer, "weight_loader_v2"):
+        return layer.weight_loader_v2
+    if isinstance(layer, ReplicatedLinear):
+        return lambda param, loaded_weight: _load_gguf_replicated_weight(
+            layer, param, loaded_weight
+        )
+    return fallback_weight_loader
 
 
 def _resolve_gguf_weight_type_loader(
@@ -198,6 +272,15 @@ def _gguf_moe_weight_loader(
     return_success: bool = False,
 ) -> bool | None:
     _materialize_gguf_moe_param(layer, param, loaded_weight, shard_id)
+    # A plane-repacked slab holds aligned planes, not the interleaved GGUF
+    # bytes this loader writes. Loading weights into one would silently mix the
+    # two layouts, so refuse.
+    data = getattr(param, "data", param)
+    if q2_0_weight_layout(data) == Q2_LAYOUT_PLANES:
+        raise RuntimeError(
+            "refusing to load GGUF MoE weights into a slab already repacked "
+            "into aligned Q2_0 planes"
+        )
     return base_weight_loader(
         param,
         loaded_weight,

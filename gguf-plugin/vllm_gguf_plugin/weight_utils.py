@@ -188,7 +188,12 @@ def gguf_quant_weights_iterator_multi(
 
             weight_type = tensor.tensor_type
             if weight_type.name not in _QUANT_TYPES:
-                yield name.replace("weight", "weight_type"), torch.tensor(weight_type)
+                marker_name = (
+                    name.removesuffix(".weight") + ".weight_type"
+                    if name.endswith(".weight")
+                    else name + ".weight_type"
+                )
+                yield marker_name, torch.tensor(weight_type)
 
             weight = tensor.data
             if weight_type.name == "BF16" and weight.dtype == np.uint8:

@@ -22,13 +22,32 @@ from vllm.model_executor.utils import set_weight_attrs
 from vllm.utils.torch_utils import direct_register_custom_op
 
 from .. import ops
+from ..settings import prefill_w2_block_m
+from ..triton.fused_moe.interface import (
+    TRITON_MOE_SUPPORTED_TYPES,
+)
+from ..triton.fused_moe.utils import (
+    Q2_LAYOUT_INTERLEAVED,
+    require_q2_0_layout,
+)
+from ..triton.gemm.utils import GGML_TYPE_Q2_0
 from .params import (
     GGUFUninitializedWeightParameter,
     GGUFUninitializedWeightTypeParameter,
     _gguf_moe_weight_loader,
     _gguf_moe_weight_type_loader,
 )
-from .utils import MMQ_QUANT_TYPES, MMVQ_QUANT_TYPES, logger
+from .utils import MMVQ_QUANT_TYPES, logger
+
+
+def _use_grouped_moe(
+    num_tokens: int, weight_type: int, weight_type2: int
+) -> bool:
+    return (
+        num_tokens > 64
+        and int(weight_type) in TRITON_MOE_SUPPORTED_TYPES
+        and int(weight_type2) in TRITON_MOE_SUPPORTED_TYPES
+    )
 
 
 def _fused_moe_gguf(
@@ -54,9 +73,7 @@ def _fused_moe_gguf(
 
     out_hidden_states = torch.empty_like(x)
     if (
-        weight_type2 in MMQ_QUANT_TYPES
-        and weight_type in MMQ_QUANT_TYPES
-        and x.shape[0] > 64
+        _use_grouped_moe(x.shape[0], weight_type, weight_type2)
     ):
         num_tokens, _ = x.shape
         E, N, _ = w1.shape
@@ -78,12 +95,27 @@ def _fused_moe_gguf(
             num_tokens,
         )
         out = act(out)
+        # Re-align only W2 for the opt-in GSQ prefill tile. W1 keeps its
+        # faster four-route tile. Decode keeps the original alignment.
+        w2_block_size = ops.ggml_moe_get_block_size(
+            weight_type2, num_tokens * top_k
+        )
+        if (
+            w2_block_size != block_size and prefill_w2_block_m() != 4
+        ):
+            w2_sorted_ids, w2_expert_ids, w2_num_post_padded = moe_align_block_size(
+                topk_ids, w2_block_size, E
+            )
+        else:
+            w2_sorted_ids, w2_expert_ids, w2_num_post_padded = (
+                sorted_token_ids, expert_ids, num_tokens_post_padded
+            )
         out = ops.ggml_moe_a8(
             out,
             w2,
-            sorted_token_ids,
-            expert_ids,
-            num_tokens_post_padded,
+            w2_sorted_ids,
+            w2_expert_ids,
+            w2_num_post_padded,
             weight_type2,
             w2.shape[1],
             1,
@@ -110,6 +142,14 @@ def _fused_moe_gguf(
         ops.moe_sum(out, out_hidden_states)
     else:
         from . import fused_mul_mat_gguf as fused_mul_mat_gguf_op
+
+        # The slow path dequantizes each expert slab from the interleaved GGUF
+        # bytes, so a plane-repacked slab must not reach it.
+        for wtype, wtensor in ((weight_type, w1), (weight_type2, w2)):
+            if int(wtype) == GGML_TYPE_Q2_0:
+                require_q2_0_layout(
+                    wtensor, Q2_LAYOUT_INTERLEAVED, "GGUF MoE dequantize fallback"
+                )
 
         logger.warning_once(
             "There is no support for fast MoE kernel "

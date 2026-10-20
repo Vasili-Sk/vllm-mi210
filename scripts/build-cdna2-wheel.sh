@@ -26,6 +26,9 @@ trap cleanup EXIT
 rm -rf -- "$OUT" "$VERIFY"
 mkdir -p "$OUT" "$VERIFY"
 export ROCM_PATH
+export FETCHCONTENT_BASE_DIR="$HOME/scratch/$SCRATCH_ID/fetchcontent"
+export CARGO_TARGET_DIR="$HOME/scratch/$SCRATCH_ID/cargo-target"
+export PYTHONPYCACHEPREFIX="$HOME/scratch/$SCRATCH_ID/pycache"
 export PYTORCH_ROCM_ARCH=gfx90a
 export VLLM_TARGET_DEVICE=rocm
 export MAX_JOBS=${MAX_JOBS:-32}

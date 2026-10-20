@@ -21,6 +21,21 @@ using torch::headeronly::ScalarType;
 using torch::stable::Tensor;
 using torch::stable::accelerator::DeviceGuard;
 
+// Output buffers of the GGUF matrix kernels are written element by element by
+// the compute kernel: mul_mat_vec_q writes every (vec, row), mmq and the MoE
+// kernels write every (route, row) reached by the sorted-id list, and the MoE
+// vector kernel writes every (route, row). None of them accumulates into the
+// output, so the buffers need no zero fill. Keep a compatibility switch for
+// controlled comparisons with the previous behavior.
+static inline bool gguf_fill_outputs_with_zero() {
+  static const bool fill = []() {
+    const char *e = getenv("VLLM_GGUF_NO_REDUNDANT_ZEROS");
+    if (e == nullptr) e = getenv("VLLM_GSQ_NO_REDUNDANT_ZEROS");
+    return e != nullptr && atoi(e) == 0;
+  }();
+  return fill;
+}
+
 static inline cudaStream_t get_current_cuda_stream(int32_t device_index) {
   void* raw_stream = nullptr;
   TORCH_ERROR_CODE_CHECK(
@@ -109,7 +124,9 @@ Tensor ggml_mul_mat_vec_a8(Tensor W,  // quant weight
   const int64_t padded = (col + 512 - 1) / 512 * 512;
   const int32_t device_idx = X.get_device_index();
   const DeviceGuard device_guard(device_idx);
-  Tensor Y = torch::stable::new_zeros(W, {vecs, row}, X.scalar_type());
+  Tensor Y = gguf_fill_outputs_with_zero()
+                 ? torch::stable::new_zeros(W, {vecs, row}, X.scalar_type())
+                 : torch::stable::new_empty(W, {vecs, row}, X.scalar_type());
   cudaStream_t stream = get_current_cuda_stream(device_idx);
   Tensor quant_X =
       torch::stable::new_empty(W, {vecs, padded / 32 * 9}, ScalarType::Int);
@@ -225,7 +242,9 @@ Tensor ggml_mul_mat_a8(Tensor W,  // quant weight
   int64_t batch = X.sizes()[0];
   const int32_t device_idx = X.get_device_index();
   const DeviceGuard device_guard(device_idx);
-  Tensor Y = torch::stable::new_zeros(W, {batch, row}, X.scalar_type());
+  Tensor Y = gguf_fill_outputs_with_zero()
+                 ? torch::stable::new_zeros(W, {batch, row}, X.scalar_type())
+                 : torch::stable::new_empty(W, {batch, row}, X.scalar_type());
   cudaStream_t stream = get_current_cuda_stream(device_idx);
   Tensor quant_X =
       torch::stable::new_empty(W, {batch, padded / 32 * 9}, ScalarType::Int);
@@ -298,8 +317,11 @@ Tensor ggml_moe_a8(Tensor X,  // input
   int64_t padded = (col + 512 - 1) / 512 * 512;
   const int32_t device_idx = X.get_device_index();
   const DeviceGuard device_guard(device_idx);
-  Tensor Y =
-      torch::stable::new_zeros(W, {tokens * top_k, row}, X.scalar_type());
+  Tensor Y = gguf_fill_outputs_with_zero()
+                 ? torch::stable::new_zeros(
+                       W, {tokens * top_k, row}, X.scalar_type())
+                 : torch::stable::new_empty(
+                       W, {tokens * top_k, row}, X.scalar_type());
   cudaStream_t stream = get_current_cuda_stream(device_idx);
   Tensor quant_X =
       torch::stable::new_empty(W, {tokens, padded / 32 * 9}, ScalarType::Int);

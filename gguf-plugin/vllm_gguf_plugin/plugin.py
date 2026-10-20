@@ -3,6 +3,7 @@
 from functools import wraps
 from pathlib import Path
 
+import gguf
 import vllm.engine.arg_utils as arg_utils_module
 import vllm.transformers_utils.config as config_module
 from vllm.config.load import LoadConfig
@@ -19,6 +20,7 @@ from .config_parser import GGUFConfigParser
 from .gguf_utils import check_gguf_file, is_gguf, is_remote_gguf, split_remote_gguf
 from .loader import GGUFModelLoader
 from .quantization import DiffusionGGUFConfig, GGUFConfig
+from .settings import boolean_setting
 from .weights_adapter.diffusion.integration import _patch_diffusers_loader
 
 OOTGGUFConfig = GGUFConfig
@@ -29,6 +31,21 @@ def _is_gguf_reference(model: str | None) -> bool:
     if not model:
         return False
     return model.endswith(".gguf") or is_remote_gguf(model) or is_gguf(model)
+
+
+def _is_qwen4_exp_gguf(model: str) -> bool:
+    if not check_gguf_file(model):
+        return False
+    reader = gguf.GGUFReader(model, "r")
+    field = reader.get_field("general.architecture")
+    if field is None:
+        return False
+    value = field.parts[-1]
+    if hasattr(value, "tobytes"):
+        value = value.tobytes()
+    if isinstance(value, bytes):
+        value = value.decode("utf-8")
+    return value == "qwen4exp"
 
 
 def _get_gguf_config_source(
@@ -68,6 +85,15 @@ def _patch_engine_args() -> None:
                 self.model_weights = gguf_model
             if self.served_model_name is None:
                 self.served_model_name = [gguf_model]
+            # The file-backed PLE path stages rows outside the model graph, in
+            # the model-runner input preparation. Decode graph replay is
+            # opt-in: VLLM_GGUF_QWEN4EXP_ALLOW_GRAPH=1 keeps the caller's
+            # compilation settings. The default stays eager-only.
+            if _is_qwen4_exp_gguf(gguf_model):
+                if not boolean_setting(
+                    "VLLM_GGUF_QWEN4EXP_ALLOW_GRAPH", False
+                ):
+                    self.enforce_eager = True
             self.model = _get_gguf_config_source(
                 gguf_model,
                 self.tokenizer if isinstance(self.tokenizer, str) else None,
@@ -86,15 +112,32 @@ def _patch_engine_args() -> None:
         if self.speculative_config is not None:
             configured_model = configured_model or self.speculative_config.get("model")
 
-        config = original_create_speculative_config(self, *args, **kwargs)
+        explicit_gguf = (
+            configured_model
+            if isinstance(configured_model, str)
+            and _is_gguf_reference(configured_model)
+            else None
+        )
+        original_speculative_config = self.speculative_config
+        if explicit_gguf is not None and self.speculative_config is not None:
+            # ModelConfig needs a Hugging Face config source. Keep the explicit
+            # sidecar as model_weights and use the target's preserved config for
+            # draft construction. SpeculativeConfig later changes it to MTP.
+            rewritten = dict(self.speculative_config)
+            rewritten["model"] = self.model
+            rewritten.setdefault("quantization", "gguf")
+            self.speculative_config = rewritten
+        try:
+            config = original_create_speculative_config(self, *args, **kwargs)
+        finally:
+            self.speculative_config = original_speculative_config
+
         gguf_model = self.model_weights
-        if (
-            config is not None
-            and config.method == "mtp"
-            and configured_model is None
-            and _is_gguf_reference(gguf_model)
-        ):
-            config.draft_model_config.model_weights = gguf_model
+        if config is not None and config.method == "mtp":
+            if explicit_gguf is not None:
+                config.draft_model_config.model_weights = explicit_gguf
+            elif configured_model is None and _is_gguf_reference(gguf_model):
+                config.draft_model_config.model_weights = gguf_model
         return config
 
     EngineArgs.create_speculative_config = create_speculative_config

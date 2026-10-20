@@ -1,0 +1,56 @@
+# vLLM CDNA2 release tree
+
+This repository is the source tree for the combined CDNA2 release.
+
+## Components
+
+- `vllm/` contains the vLLM Python source.
+- `csrc/rocm/` contains the vLLM ROCm native source.
+- `csrc/rocm/qwen4_exp/` contains the integrated Qwen4Exp QSA kernels.
+- `gguf-plugin/` contains the GGUF plugin source.
+- `gguf-plugin/gguf-py/` contains the GGUF reader source that supports Swift `Q2_0` type 42.
+- `scripts/` contains the local build and wheel test commands.
+
+The build does not copy native libraries from an installed environment. It compiles the native code from this tree.
+
+## Build
+
+Build the gfx90a vLLM wheel:
+
+```bash
+./scripts/build-cdna2-wheel.sh
+```
+
+Build the GGUF reader and GGUF plugin wheels:
+
+```bash
+./scripts/build-cdna2-gguf-plugin.sh
+```
+
+The scripts write all wheels and temporary build data under `~/scratch/`. They remove generated build directories from the source tree.
+
+## Test
+
+Test QSA operator registration and deterministic execution on the MI210:
+
+```bash
+./scripts/test-qsa-wheel.sh
+```
+
+Test installation and import of the combined wheel set:
+
+```bash
+./scripts/test-gguf-plugin-wheels.sh
+```
+
+The QSA test uses `~/mi210_lock`. The test does not use the tracked legacy QSA shared libraries.
+
+## Release set
+
+A release has three wheels:
+
+1. The vLLM wheel.
+2. The bundled `gguf` wheel.
+3. The `vllm-gguf-plugin` wheel.
+
+Keep these wheels at matching source commits. Do not treat an installed environment as source.

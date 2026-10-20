@@ -45,6 +45,7 @@ def is_layer_skipped_gguf(
 
 UNQUANTIZED_TYPES = {WeightType.F32, WeightType.F16, WeightType.BF16}
 STANDARD_QUANT_TYPES = {
+    42,  # Q2_0 in the Swift GGUF format extension.
     WeightType.Q4_0,
     WeightType.Q4_1,
     WeightType.Q5_0,

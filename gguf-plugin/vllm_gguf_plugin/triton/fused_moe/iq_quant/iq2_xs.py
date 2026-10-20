@@ -38,6 +38,7 @@ def iq2_xs_moe_kernel(
     stride_wk,
     stride_ym,
     stride_yn,
+    num_sorted,
     grid_ptr,
     sign_ptr,
     BLOCK_M: tl.constexpr,
@@ -46,8 +47,11 @@ def iq2_xs_moe_kernel(
 ):
     pid_m = tl.program_id(axis=0)
     pid_n = tl.program_id(axis=1)
+    if pid_m * BLOCK_M >= tl.load(num_tokens_post_padded_ptr):
+        return
     offs_output, offs_token, token_mask = load_moe_token_info(
-        sorted_token_ids_ptr, pid_m, top_k, num_valid_tokens, BLOCK_M=BLOCK_M
+        sorted_token_ids_ptr, pid_m, top_k, num_valid_tokens, num_sorted,
+        BLOCK_M=BLOCK_M
     )
     expert = tl.load(expert_ids_ptr + pid_m)
     if expert < 0:
