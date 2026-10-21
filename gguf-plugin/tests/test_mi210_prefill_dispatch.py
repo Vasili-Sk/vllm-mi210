@@ -342,3 +342,207 @@ def test_packed_q2_w2_contract(monkeypatch):
         moe_utils.require_q2_0_layout(
             weight, moe_utils.Q2_LAYOUT_INTERLEAVED, "negative control"
         )
+
+
+def test_vec_fallback_aligns_with_token_aware_consumer_block_m(monkeypatch):
+    x = FakeTensor((640, 640), torch.bfloat16)
+    weight = FakeTensor((512, 2560, 180), torch.uint8)
+    topk_ids = torch.zeros((64, 10), dtype=torch.int32)
+    block_size_calls = []
+    alignment_calls = []
+
+    monkeypatch.setattr(ops, "_cuda_kernel_available", lambda *_args: False)
+
+    def block_size(quant_type, tokens, **kwargs):
+        block_size_calls.append((quant_type, tokens, kwargs))
+        return 16
+
+    monkeypatch.setattr(ops, "get_triton_moe_block_m", block_size)
+
+    import vllm.model_executor.layers.fused_moe.fused_moe as vllm_fused_moe
+
+    def align(ids, block_m, experts):
+        alignment_calls.append((ids, block_m, experts))
+        return "sorted", "experts", "count"
+
+    monkeypatch.setattr(vllm_fused_moe, "moe_align_block_size", align)
+    monkeypatch.setattr(ops, "ggml_moe_a8_triton", lambda *_args: "ok")
+
+    assert ops.ggml_moe_a8_vec(
+        x, weight, topk_ids, 1, GGML_TYPE_Q2_0, 2560, 640
+    ) == "ok"
+    assert block_size_calls == [
+        (
+            GGML_TYPE_Q2_0,
+            640,
+            {"X": x, "W": weight, "row": 2560, "top_k": 1},
+        )
+    ]
+    assert alignment_calls == [(topk_ids, 16, 512)]
+
+
+def test_q2_route_metadata_rejects_block_m_mismatch():
+    q2_0 = standard_quant.q2_0
+    q2_0._require_route_metadata_block_m(
+        torch.empty((160,), dtype=torch.int32),
+        torch.empty((10,), dtype=torch.int32),
+        16,
+    )
+    with pytest.raises(ValueError, match="route metadata BLOCK_M mismatch"):
+        q2_0._require_route_metadata_block_m(
+            torch.empty((40,), dtype=torch.int32),
+            torch.empty((10,), dtype=torch.int32),
+            16,
+        )
+
+
+def test_q2_interleaved_dispatch_requires_strict_metadata(monkeypatch):
+    q2_0 = standard_quant.q2_0
+    monkeypatch.setattr(q2_0, "boolean_setting", lambda *_args, **_kwargs: False)
+    monkeypatch.setattr(q2_0, "require_q2_0_layout", lambda *_args: None)
+    calls = []
+    monkeypatch.setattr(
+        q2_0,
+        "run_triton_fused_moe_kernel",
+        lambda *_args, **kwargs: calls.append(kwargs) or "ok",
+    )
+    assert q2_0.ggml_moe_q2_0_triton(
+        object(),
+        FakeTensor((512, 2560, 180), torch.uint8),
+        object(),
+        object(),
+        object(),
+        2560,
+        1,
+        640,
+    ) == "ok"
+    assert calls == [
+        {
+            "block_k_blocks": 1,
+            "num_warps": 4,
+            "strict_metadata": True,
+        }
+    ]
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available(), reason="requires real ROCm alignment"
+)
+@pytest.mark.parametrize(
+    "logical_m,routed_rows,consumer_block_m,expect_padding",
+    [
+        (1, 10, 4, True),
+        (64, 640, 16, False),
+        (65, 650, 16, True),
+        (130, 1300, 16, True),
+    ],
+)
+def test_q2_real_route_metadata_contract(
+    monkeypatch, logical_m, routed_rows, consumer_block_m, expect_padding
+):
+    from vllm.model_executor.layers.fused_moe.fused_moe import (
+        moe_align_block_size,
+    )
+
+    monkeypatch.setenv("VLLM_GGUF_PREFILL_W2_BLOCK_M", "16")
+    topk_ids = (
+        torch.arange(routed_rows, dtype=torch.int32, device="cuda") % 8
+    ).reshape(logical_m, 10)
+    expert_map = torch.arange(8, dtype=torch.int32, device="cuda")
+    expert_map[-1] = -1
+    sorted_ids, expert_ids, num_tokens_post_pad = moe_align_block_size(
+        topk_ids,
+        consumer_block_m,
+        8,
+        expert_map=expert_map,
+    )
+    torch.cuda.synchronize()
+
+    valid_metadata = int(num_tokens_post_pad.item())
+    assert valid_metadata % consumer_block_m == 0
+    assert (expert_ids[: valid_metadata // consumer_block_m] < 0).any().item()
+    has_padding = (sorted_ids[:valid_metadata] >= routed_rows).any().item()
+    assert has_padding is expect_padding
+
+    q2_0 = standard_quant.q2_0
+    q2_0._require_route_metadata_block_m(
+        sorted_ids, expert_ids, consumer_block_m
+    )
+
+    x = torch.zeros((routed_rows, 64), dtype=torch.bfloat16, device="cuda")
+    weight = torch.zeros((8, 1, 18), dtype=torch.uint8, device="cuda")
+    validated = moe_utils._validate_args(
+        weight,
+        x,
+        sorted_ids,
+        expert_ids,
+        num_tokens_post_pad,
+        1,
+        1,
+        routed_rows,
+        GGML_TYPE_Q2_0,
+        consumer_block_m,
+        True,
+    )
+    assert validated[6] == routed_rows
+    assert validated[7] == sorted_ids.numel()
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available(), reason="requires real ROCm alignment"
+)
+@pytest.mark.parametrize(
+    "logical_m,routed_rows", [(64, 640), (65, 650), (130, 1300)]
+)
+def test_q2_old_block4_metadata_rejected_before_consumer_side_effects(
+    monkeypatch, logical_m, routed_rows
+):
+    from vllm.model_executor.layers.fused_moe.fused_moe import (
+        moe_align_block_size,
+    )
+
+    monkeypatch.setenv("VLLM_GGUF_PREFILL_W2_BLOCK_M", "16")
+    topk_ids = (
+        torch.arange(routed_rows, dtype=torch.int32, device="cuda") % 8
+    ).reshape(logical_m, 10)
+    sorted_ids, expert_ids, num_tokens_post_pad = moe_align_block_size(
+        topk_ids, 4, 8
+    )
+    torch.cuda.synchronize()
+
+    x = torch.zeros((routed_rows, 64), dtype=torch.bfloat16, device="cuda")
+    weight = torch.zeros((8, 1, 18), dtype=torch.uint8, device="cuda")
+    q2_0 = standard_quant.q2_0
+
+    monkeypatch.setattr(q2_0, "boolean_setting", lambda *_args, **_kwargs: False)
+    with pytest.raises(ValueError, match="route metadata BLOCK_M mismatch"):
+        q2_0.ggml_moe_q2_0_triton(
+            x,
+            weight,
+            sorted_ids,
+            expert_ids,
+            num_tokens_post_pad,
+            1,
+            1,
+            routed_rows,
+        )
+
+    repack_calls = []
+    monkeypatch.setattr(
+        q2_0,
+        "_q2_packed_planes",
+        lambda *_args: repack_calls.append(True),
+    )
+    with pytest.raises(ValueError, match="route metadata BLOCK_M mismatch"):
+        q2_0._ggml_moe_q2_0_packed(
+            x,
+            weight,
+            sorted_ids,
+            expert_ids,
+            num_tokens_post_pad,
+            1,
+            1,
+            routed_rows,
+        )
+    assert repack_calls == []
+    assert not hasattr(weight, q2_0._Q2_PLANES_ATTR)

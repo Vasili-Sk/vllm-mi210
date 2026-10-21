@@ -317,8 +317,22 @@ def ggml_moe_a8_vec(
     from vllm.model_executor.layers.fused_moe.fused_moe import moe_align_block_size
 
     E = W.shape[0]
+    # Alignment and consumer must use the same token-aware BLOCK_M. This is
+    # especially important for W2: ``tokens`` is the routed-row count
+    # (logical tokens * top_k), so Q2_0 switches to its wider prefill tile.
+    # Aligning with the decode default while the consumer uses the prefill
+    # tile mismatches expert_ids and sorted_token_ids, producing skipped or
+    # wrongly-owned routes.
+    block_m = get_triton_moe_block_m(
+        quant_type,
+        tokens,
+        X=X,
+        W=W,
+        row=row,
+        top_k=top_k,
+    )
     sorted_token_ids, expert_ids, num_tokens_post_padded = moe_align_block_size(
-        topk_ids, get_triton_moe_block_m(quant_type), E
+        topk_ids, block_m, E
     )
     return ggml_moe_a8_triton(
         X,

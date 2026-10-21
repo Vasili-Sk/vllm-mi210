@@ -159,6 +159,7 @@ def ggml_moe_q2_0_triton(
         GGML_TYPE_Q2_0,
         block_k_blocks=1,
         num_warps=4,
+        strict_metadata=True,
     )
 
 @triton.jit
@@ -266,7 +267,8 @@ def q2_0_packed_moe_kernel(
         x_dtype = x_tile.dtype
         packed = tl.load(
             qs_rows + kb_start * 16 + offs_byte[None, :],
-            mask=n_mask[:, None] & (offs_byte[None, :] < (num_k_blocks - kb_start) * 16),
+            mask=n_mask[:, None]
+            & (offs_byte[None, :] < (num_k_blocks - kb_start) * 16),
             other=0,
         )
         p3 = tl.reshape(packed, (BLOCK_N, BLOCK_KB, 16)).to(tl.int32)
@@ -334,6 +336,25 @@ def _q2_packed_planes(
     return planes
 
 
+def _require_route_metadata_block_m(
+    sorted_token_ids: torch.Tensor,
+    expert_ids: torch.Tensor,
+    block_m: int,
+) -> None:
+    """Reject producer/consumer BLOCK_M mismatches before a Q2 launch."""
+    actual_token_ids = sorted_token_ids.numel()
+    expected_blocks = triton.cdiv(actual_token_ids, block_m)
+    if expert_ids.numel() != expected_blocks:
+        raise ValueError(
+            "Q2_0 route metadata BLOCK_M mismatch before launch: "
+            f"BLOCK_M={block_m}, sorted_token_ids.numel()={actual_token_ids}, "
+            f"expert_ids.numel()={expert_ids.numel()}, "
+            f"expected expert_ids.numel()={expected_blocks}"
+        )
+    if expert_ids.numel() * block_m - actual_token_ids >= block_m:
+        raise ValueError("Q2_0 route metadata capacity exceeds one BLOCK_M tail")
+
+
 def _ggml_moe_q2_0_packed(
     X: torch.Tensor,
     W: torch.Tensor,
@@ -344,10 +365,11 @@ def _ggml_moe_q2_0_packed(
     top_k: int,
     tokens: int,
 ) -> torch.Tensor:
+    block_m = get_triton_moe_block_m(GGML_TYPE_Q2_0, tokens)
+    _require_route_metadata_block_m(sorted_token_ids, expert_ids, block_m)
     qs, scales, _experts, k_blocks = _q2_packed_planes(W, row)
     num_valid_tokens = tokens * top_k
     out = torch.zeros((num_valid_tokens, row), dtype=X.dtype, device=X.device)
-    block_m = get_triton_moe_block_m(GGML_TYPE_Q2_0, tokens)
     settings = Q2PackedKernelSettings.from_environment(
         block_n=PACK_BLOCK_N,
         block_k_blocks=PACK_BLOCK_KB,

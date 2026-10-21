@@ -77,7 +77,9 @@ if (( BUILD_PLUGIN )); then
   )
 fi
 
-"$TARGET/bin/python" - <<'PY'
+(
+  cd "$TARGET"
+  "$TARGET/bin/python" - <<'PY'
 import gguf
 import torch
 import vllm
@@ -90,6 +92,7 @@ assert int(gguf.GGMLQuantizationType.Q2_0) == 42
 assert hasattr(torch.ops._rocm_C, "qwen4_exp_qsa_project")
 print(vllm.__version__)
 PY
+)
 {
   printf 'source_commit %s\n' "$(git -C "$ROOT" rev-parse HEAD)"
   printf 'source_status\n'
