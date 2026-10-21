@@ -101,3 +101,71 @@ def prefill_w2_block_m() -> int:
         choices=frozenset({4, 8, 16}),
         legacy_name="VLLM_GSQ_PREFILL_W2_BLOCK_M",
     )
+
+
+@dataclass(frozen=True)
+class _PrefillMfmaSettings:
+    q6_k: bool
+    iq2_s: bool
+    iq3_xxs: bool
+    iq3_s: bool
+    iq4_xs: bool
+    iq4_nl_w2: bool
+
+
+_PREFILL_MFMA_SETTINGS = _PrefillMfmaSettings(
+    q6_k=boolean_setting(
+        "VLLM_GGUF_Q6K_PREFILL_MFMA",
+        False,
+        legacy_name="VLLM_GSQ_Q6K_PREFILL_MFMA",
+    ),
+    iq2_s=boolean_setting(
+        "VLLM_GGUF_IQ2S_PREFILL_MFMA",
+        False,
+        legacy_name="VLLM_GSQ_IQ2S_PREFILL_MFMA",
+    ),
+    iq3_xxs=boolean_setting(
+        "VLLM_GGUF_IQ3XXS_PREFILL_MFMA",
+        False,
+        legacy_name="VLLM_GSQ_IQ3XXS_PREFILL_MFMA",
+    ),
+    iq3_s=boolean_setting(
+        "VLLM_GGUF_IQ3S_PREFILL_MFMA",
+        False,
+        legacy_name="VLLM_GSQ_IQ3S_PREFILL_MFMA",
+    ),
+    iq4_xs=boolean_setting(
+        "VLLM_GGUF_IQ4XS_PREFILL_MFMA",
+        False,
+        legacy_name="VLLM_GSQ_IQ4XS_PREFILL_MFMA",
+    ),
+    iq4_nl_w2=boolean_setting(
+        "VLLM_GGUF_IQ4NL_W2_PREFILL_MFMA",
+        False,
+        legacy_name="VLLM_GSQ_IQ4NL_W2_PREFILL_MFMA",
+    ),
+)
+
+
+def q6_k_prefill_mfma() -> bool:
+    return _PREFILL_MFMA_SETTINGS.q6_k
+
+
+def iq2_s_prefill_mfma() -> bool:
+    return _PREFILL_MFMA_SETTINGS.iq2_s
+
+
+def iq3_xxs_prefill_mfma() -> bool:
+    return _PREFILL_MFMA_SETTINGS.iq3_xxs
+
+
+def iq3_s_prefill_mfma() -> bool:
+    return _PREFILL_MFMA_SETTINGS.iq3_s
+
+
+def iq4_xs_prefill_mfma() -> bool:
+    return _PREFILL_MFMA_SETTINGS.iq4_xs
+
+
+def iq4_nl_w2_prefill_mfma() -> bool:
+    return _PREFILL_MFMA_SETTINGS.iq4_nl_w2

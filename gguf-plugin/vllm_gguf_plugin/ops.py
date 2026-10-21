@@ -2,7 +2,7 @@
 
 import torch
 
-from .settings import boolean_setting
+from .settings import boolean_setting, q6_k_prefill_mfma
 from .triton.dequantize.interface import ggml_dequantize_triton
 from .triton.fused_moe.interface import ggml_moe_a8_triton
 from .triton.fused_moe.utils import (
@@ -10,7 +10,6 @@ from .triton.fused_moe.utils import (
     get_triton_moe_block_m,
     require_q2_0_layout,
 )
-from .triton.gemm.utils import GGML_TYPE_Q2_0
 from .triton.gemm.interface import ggml_mul_mat_a8_triton
 from .triton.gemm.utils import (
     GGML_TYPE_IQ1_M,
@@ -22,6 +21,7 @@ from .triton.gemm.utils import (
     GGML_TYPE_IQ3_XXS,
     GGML_TYPE_IQ4_NL,
     GGML_TYPE_IQ4_XS,
+    GGML_TYPE_Q2_0,
     GGML_TYPE_Q2_K,
     GGML_TYPE_Q3_K,
     GGML_TYPE_Q4_0,
@@ -33,6 +33,7 @@ from .triton.gemm.utils import (
     GGML_TYPE_Q6_K,
     GGML_TYPE_Q8_0,
 )
+from .triton.platform import is_gfx90a_tensor
 
 try:
     from torch.library import register_fake
@@ -201,12 +202,46 @@ def ggml_mul_mat_vec_a8(
     return ggml_mul_mat_a8_triton(W, X, quant_type, row)
 
 
+def _q6_k_prefill_mfma_enabled(
+    W: torch.Tensor, X: torch.Tensor, quant_type: int, row: int
+) -> bool:
+    if not q6_k_prefill_mfma() or int(quant_type) != GGML_TYPE_Q6_K:
+        return False
+    if not is_gfx90a_tensor(X) or W.device != X.device:
+        return False
+    if X.dtype is not torch.bfloat16 or X.dim() not in (2, 3):
+        return False
+    if W.dtype is not torch.uint8 or W.dim() != 2:
+        return False
+    if not X.is_contiguous() or not W.is_contiguous():
+        return False
+    if X.data_ptr() % 16 != 0 or W.data_ptr() % 16 != 0:
+        return False
+    if X.numel() // X.shape[-1] <= 64:
+        return False
+    shape = (row, X.shape[-1])
+    if shape not in {
+        (2560, 6144),
+        (512, 2560),
+        (640, 2560),
+        (6144, 2560),
+        (10240, 2560),
+        (12288, 2560),
+    }:
+        return False
+    return tuple(W.shape) == (row, X.shape[-1] // 256 * 210)
+
+
 def ggml_mul_mat_a8(
     W: torch.Tensor,
     X: torch.Tensor,
     quant_type: int,
     row: int,
 ) -> torch.Tensor:
+    if _q6_k_prefill_mfma_enabled(W, X, quant_type, row):
+        from .triton.gemm.k_quant.q6_k_prefill import run_q6_k_prefill
+
+        return run_q6_k_prefill(W, X, row)
     if _cuda_gemm_kernel_available("ggml_mul_mat_a8", quant_type):
         return torch.ops._C_gguf.ggml_mul_mat_a8(W, X, quant_type, row)
     return ggml_mul_mat_a8_triton(W, X, quant_type, row)
@@ -298,10 +333,20 @@ def ggml_moe_a8_vec(
     )
 
 
-def ggml_moe_get_block_size(quant_type: int, tokens: int | None = None) -> int:
+def ggml_moe_get_block_size(
+    quant_type: int,
+    tokens: int | None = None,
+    *,
+    X: torch.Tensor | None = None,
+    W: torch.Tensor | None = None,
+    row: int | None = None,
+    top_k: int | None = None,
+) -> int:
     if _cuda_gemm_kernel_available("ggml_moe_get_block_size", quant_type):
         return torch.ops._C_gguf.ggml_moe_get_block_size(quant_type)
-    return get_triton_moe_block_m(quant_type, tokens)
+    return get_triton_moe_block_m(
+        quant_type, tokens, X=X, W=W, row=row, top_k=top_k
+    )
 
 
 def moe_sum(input: torch.Tensor, output: torch.Tensor) -> None:

@@ -6,7 +6,16 @@ import torch
 import triton
 import triton.language as tl
 
-from ...settings import boolean_setting, prefill_w2_block_m
+from ...settings import (
+    boolean_setting,
+    iq2_s_prefill_mfma,
+    iq3_s_prefill_mfma,
+    iq3_xxs_prefill_mfma,
+    iq4_nl_w2_prefill_mfma,
+    iq4_xs_prefill_mfma,
+    prefill_w2_block_m,
+)
+from ..platform import is_gfx90a_tensor
 from ..gemm.utils import (
     BLOCK_BYTES_BY_TYPE,
     BLOCK_QK_BY_TYPE,
@@ -72,11 +81,6 @@ TRITON_MOE_BLOCK_M_BY_TYPE: dict[int, int] = {
 }
 
 
-# IQ4_NL and Q2_0 are the exact GSQ routed W2 types. The opt-in changes
-# their prefill tile only. W1 and decode keep their original four-route tile.
-_GSQ_PREFILL_W2_TYPES = frozenset({GGML_TYPE_IQ4_NL, GGML_TYPE_Q2_0})
-
-
 # Q2_0 MoE slabs exist in two mutually exclusive byte layouts:
 #   "interleaved" - the GGUF on-disk form, 18 bytes per 64 values
 #                   ([scales:2][qs:16]), read by the shipped kernels and by the
@@ -129,10 +133,131 @@ def require_q2_0_layout(
         )
 
 
-def get_triton_moe_block_m(quant_type: int, tokens: int | None = None) -> int:
-    block_m = prefill_w2_block_m()
-    if tokens is not None and tokens > 64 and quant_type in _GSQ_PREFILL_W2_TYPES:
-        return block_m
+def _canonical_prefill_mfma_enabled(
+    enabled: bool,
+    X: torch.Tensor | None,
+    W: torch.Tensor | None,
+    row: int | None,
+    top_k: int | None,
+    tokens: int | None,
+    *,
+    input_width: int,
+    output_rows: int,
+    packed_width: int,
+    required_top_k: int,
+) -> bool:
+    if not enabled or None in (row, top_k, tokens) or X is None or W is None:
+        return False
+    if int(tokens) <= 64 or int(top_k) != required_top_k:
+        return False
+    if not is_gfx90a_tensor(X) or W.device != X.device:
+        return False
+    if X.dtype is not torch.bfloat16 or X.dim() != 2:
+        return False
+    if W.dtype is not torch.uint8 or W.dim() != 3:
+        return False
+    if not X.is_contiguous() or not W.is_contiguous():
+        return False
+    if X.data_ptr() % 16 != 0 or W.data_ptr() % 16 != 0:
+        return False
+    return (
+        tuple(X.shape) == (int(tokens), input_width)
+        and int(row) == output_rows
+        and tuple(W.shape) == (512, output_rows, packed_width)
+    )
+
+
+def iq2_s_prefill_mfma_enabled(
+    X: torch.Tensor | None,
+    W: torch.Tensor | None,
+    row: int | None,
+    top_k: int | None,
+    tokens: int | None,
+) -> bool:
+    return _canonical_prefill_mfma_enabled(
+        iq2_s_prefill_mfma(), X, W, row, top_k, tokens,
+        input_width=2560, output_rows=1280, packed_width=820,
+        required_top_k=10,
+    )
+
+
+def iq3_xxs_prefill_mfma_enabled(
+    X: torch.Tensor | None,
+    W: torch.Tensor | None,
+    row: int | None,
+    top_k: int | None,
+    tokens: int | None,
+) -> bool:
+    return _canonical_prefill_mfma_enabled(
+        iq3_xxs_prefill_mfma(), X, W, row, top_k, tokens,
+        input_width=2560, output_rows=1280, packed_width=980,
+        required_top_k=10,
+    )
+
+
+def iq3_s_prefill_mfma_enabled(
+    X: torch.Tensor | None,
+    W: torch.Tensor | None,
+    row: int | None,
+    top_k: int | None,
+    tokens: int | None,
+) -> bool:
+    return _canonical_prefill_mfma_enabled(
+        iq3_s_prefill_mfma(), X, W, row, top_k, tokens,
+        input_width=2560, output_rows=1280, packed_width=1100,
+        required_top_k=10,
+    )
+
+
+def iq4_xs_prefill_mfma_enabled(
+    X: torch.Tensor | None,
+    W: torch.Tensor | None,
+    row: int | None,
+    top_k: int | None,
+    tokens: int | None,
+) -> bool:
+    return _canonical_prefill_mfma_enabled(
+        iq4_xs_prefill_mfma(), X, W, row, top_k, tokens,
+        input_width=2560, output_rows=1280, packed_width=1360,
+        required_top_k=10,
+    )
+
+
+def iq4_nl_w2_prefill_enabled(
+    X: torch.Tensor | None,
+    W: torch.Tensor | None,
+    row: int | None,
+    top_k: int | None,
+    tokens: int | None,
+) -> bool:
+    return _canonical_prefill_mfma_enabled(
+        iq4_nl_w2_prefill_mfma(), X, W, row, top_k, tokens,
+        input_width=640, output_rows=2560, packed_width=360,
+        required_top_k=1,
+    )
+
+
+def get_triton_moe_block_m(
+    quant_type: int,
+    tokens: int | None = None,
+    *,
+    X: torch.Tensor | None = None,
+    W: torch.Tensor | None = None,
+    row: int | None = None,
+    top_k: int | None = None,
+) -> int:
+    quant_type = int(quant_type)
+    if tokens is not None and int(tokens) > 64 and quant_type == GGML_TYPE_Q2_0:
+        return prefill_w2_block_m()
+    eligibility = {
+        GGML_TYPE_IQ2_S: (iq2_s_prefill_mfma_enabled, 16),
+        GGML_TYPE_IQ3_XXS: (iq3_xxs_prefill_mfma_enabled, 64),
+        GGML_TYPE_IQ3_S: (iq3_s_prefill_mfma_enabled, 16),
+        GGML_TYPE_IQ4_XS: (iq4_xs_prefill_mfma_enabled, 16),
+        GGML_TYPE_IQ4_NL: (iq4_nl_w2_prefill_enabled, 16),
+    }.get(quant_type)
+    if eligibility is not None and eligibility[0](X, W, row, top_k, tokens):
+        return eligibility[1]
     return TRITON_MOE_BLOCK_M_BY_TYPE.get(quant_type, TRITON_FUSED_MOE_BLOCK_M)
 
 
@@ -221,6 +346,7 @@ def _validate_args(
     tokens: int,
     quant_type: int,
     block_m: int = TRITON_FUSED_MOE_BLOCK_M,
+    strict_metadata: bool = False,
 ) -> tuple[
     torch.Tensor,
     torch.Tensor,
@@ -281,7 +407,18 @@ def _validate_args(
     max_num_blocks = expert_ids.numel()
     expected_token_ids_len = max_num_blocks * block_m
     actual_token_ids_len = sorted_token_ids.numel()
-    if actual_token_ids_len > expected_token_ids_len:
+    if strict_metadata:
+        expected_blocks = triton.cdiv(actual_token_ids_len, block_m)
+        if max_num_blocks != expected_blocks:
+            raise ValueError(
+                "route metadata BLOCK_M mismatch before launch: "
+                f"BLOCK_M={block_m}, sorted_token_ids.numel()="
+                f"{actual_token_ids_len}, expert_ids.numel()={max_num_blocks}, "
+                f"expected expert_ids.numel()={expected_blocks}"
+            )
+        if expected_token_ids_len - actual_token_ids_len >= block_m:
+            raise ValueError("route metadata capacity exceeds one BLOCK_M tail")
+    elif actual_token_ids_len > expected_token_ids_len:
         raise ValueError(
             "sorted_token_ids has more elements than expert_ids * block_m: "
             f"sorted_token_ids.numel()={actual_token_ids_len}, "
@@ -316,6 +453,7 @@ def run_triton_fused_moe_kernel(
     block_k_blocks: int = TRITON_FUSED_MOE_BLOCK_K_BLOCKS,
     num_warps: int = TRITON_NUM_WARPS,
     num_stages: int = TRITON_NUM_STAGES,
+    strict_metadata: bool = False,
 ) -> torch.Tensor:
     if block_m is None:
         block_m = get_triton_moe_block_m(quant_type, tokens)
@@ -339,6 +477,7 @@ def run_triton_fused_moe_kernel(
         tokens,
         quant_type,
         block_m,
+        strict_metadata,
     )
 
     out = moe_output_buffer(

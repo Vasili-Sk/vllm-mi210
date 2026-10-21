@@ -22,7 +22,6 @@ from vllm.model_executor.utils import set_weight_attrs
 from vllm.utils.torch_utils import direct_register_custom_op
 
 from .. import ops
-from ..settings import prefill_w2_block_m
 from ..triton.fused_moe.interface import (
     TRITON_MOE_SUPPORTED_TYPES,
 )
@@ -78,7 +77,14 @@ def _fused_moe_gguf(
         num_tokens, _ = x.shape
         E, N, _ = w1.shape
         top_k = topk_ids.shape[1]
-        block_size = ops.ggml_moe_get_block_size(weight_type)
+        block_size = ops.ggml_moe_get_block_size(
+            weight_type,
+            num_tokens,
+            X=x,
+            W=w1,
+            row=N,
+            top_k=top_k,
+        )
 
         sorted_token_ids, expert_ids, num_tokens_post_padded = moe_align_block_size(
             topk_ids, block_size, E
@@ -98,11 +104,14 @@ def _fused_moe_gguf(
         # Re-align only W2 for the opt-in GSQ prefill tile. W1 keeps its
         # faster four-route tile. Decode keeps the original alignment.
         w2_block_size = ops.ggml_moe_get_block_size(
-            weight_type2, num_tokens * top_k
+            weight_type2,
+            num_tokens * top_k,
+            X=out,
+            W=w2,
+            row=w2.shape[1],
+            top_k=1,
         )
-        if (
-            w2_block_size != block_size and prefill_w2_block_m() != 4
-        ):
+        if w2_block_size != block_size:
             w2_sorted_ids, w2_expert_ids, w2_num_post_padded = moe_align_block_size(
                 topk_ids, w2_block_size, E
             )
