@@ -72,8 +72,15 @@ export VLLM_GGUF_PREFILL_W2_BLOCK_M=16
 export VLLM_GGUF_NO_REDUNDANT_ZEROS=1
 export VLLM_GGUF_PLE_MAX_ROWS=524288
 export VLLM_GGUF_PLE_DECODE_CHUNK_ROWS=4096
-export VLLM_GGUF_PLE_PAGE_CACHE_BYTES=268435456
+export VLLM_GGUF_PLE_PAGE_CACHE_BYTES=${VLLM_GGUF_PLE_PAGE_CACHE_BYTES:-268435456}
 export VLLM_GGUF_PLE_SAMPLE_LOOKUPS=1024
+# Warm-up controls. Defaults keep the original behavior of this script.
+# VLLM_SKIP_EXECUTION_WARMUP is implemented in the GSQ attack worktree only;
+# this runtime ignores it. VLLM_DEEP_GEMM_WARMUP=skip is honored here.
+export VLLM_SKIP_EXECUTION_WARMUP=${VLLM_SKIP_EXECUTION_WARMUP:-0}
+export VLLM_DEEP_GEMM_WARMUP=${VLLM_DEEP_GEMM_WARMUP:-relax}
+COMPILATION_CONFIG=${COMPILATION_CONFIG:-'{"mode":3,"cudagraph_mode":"FULL_DECODE_ONLY","cudagraph_capture_sizes":[1],"cudagraph_num_of_warmups":1}'}
+export COMPILATION_CONFIG
 export LD_LIBRARY_PATH="$VENV/lib/python3.12/site-packages/torch/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 export PYTHONPYCACHEPREFIX="$SCRATCH/pycache"
 export TRITON_CACHE_DIR="$HOME/scratch/vllm-cdna2-shared-cache/triton"
@@ -83,6 +90,11 @@ export TILELANG_CACHE_DIR="$HOME/scratch/vllm-cdna2-shared-cache/tilelang"
 export XDG_CACHE_HOME="$HOME/scratch/vllm-cdna2-shared-cache/xdg"
 mkdir -p "$TRITON_CACHE_DIR" "$TORCHINDUCTOR_CACHE_DIR" \
   "$TORCH_EXTENSIONS_DIR" "$TILELANG_CACHE_DIR" "$XDG_CACHE_HOME"
+
+# Run from scratch, never from the repo root: `python -m` puts the cwd first on
+# sys.path, so an un-built repo `vllm/` package shadows the venv install and the
+# compiled extensions (vllm._C) are missing.
+cd "$SCRATCH"
 
 setsid "$VENV/bin/python" -m vllm.entrypoints.openai.api_server \
   --model "$MODEL" \
@@ -97,7 +109,7 @@ setsid "$VENV/bin/python" -m vllm.entrypoints.openai.api_server \
   --max-num-batched-tokens 2048 \
   --gpu-memory-utilization 0.90 \
   --num-gpu-blocks-override 16 \
-  --compilation-config '{"mode":3,"cudagraph_mode":"FULL_DECODE_ONLY","cudagraph_capture_sizes":[1]}' \
+  --compilation-config "$COMPILATION_CONFIG" \
   --port "$PORT" >"$SCRATCH/server.log" 2>&1 &
 SERVER_PID=$!
 
@@ -115,6 +127,13 @@ for _ in $(seq 1 1200); do
   sleep 1
 done
 (( ready == 1 )) || { tail -200 "$SCRATCH/server.log" >&2; exit 8; }
+
+# Optional command that runs after the server is ready and before the client.
+# Used to preload the PLE/engram table into the Linux page cache (vmtouch).
+if [[ -n "${PLE_PRE_CMD:-}" ]]; then
+  echo "PLE pre-client command: $PLE_PRE_CMD"
+  bash -c "$PLE_PRE_CMD"
+fi
 
 "$VENV/bin/python" "$ROOT/scripts/bench-2k-512.py" \
   --port "$PORT" \
