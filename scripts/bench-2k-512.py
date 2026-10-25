@@ -6,6 +6,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import random
 import statistics
 import time
 import urllib.request
@@ -16,15 +17,32 @@ PROMPT_IDS = (BASE_IDS * ((2048 + len(BASE_IDS) - 1) // len(BASE_IDS)))[:2048]
 EXPECTED_HASH = "34767a7bb4b31506fdbef647508ca0ff3e515098e6f961cba51f2169825b1914"
 
 
+def random_prompt(seed: int, vocab_size: int, length: int = 2048) -> list[int]:
+    """Return one fresh prompt of `length` ids drawn uniformly from [0, vocab_size).
+
+    A periodic prompt reuses the same n-gram keys, so the PLE/engram lookup set
+    stays tiny. A random prompt makes almost every n-gram key new, which is what
+    the engram byte source has to serve.
+    """
+    rng = random.Random(seed)
+    return [rng.randrange(vocab_size) for _ in range(length)]
+
+
 def canonical_hash(value: object) -> str:
     data = json.dumps(value, sort_keys=True, separators=(",", ":")).encode()
     return hashlib.sha256(data).hexdigest()
 
 
-def request(port: int, model: str, max_tokens: int, request_id: str) -> dict:
+def request(
+    port: int,
+    model: str,
+    max_tokens: int,
+    request_id: str,
+    prompt_ids: list[int],
+) -> dict:
     body = {
         "model": model,
-        "prompt": PROMPT_IDS,
+        "prompt": prompt_ids,
         "max_tokens": max_tokens,
         "temperature": 0.0,
         "seed": 815512,
@@ -77,6 +95,7 @@ def request(port: int, model: str, max_tokens: int, request_id: str) -> dict:
     decode_s = (token_times[-1] - token_times[0]) / 1e9
     return {
         "http_status": status,
+        "prompt_token_ids_sha256": canonical_hash(prompt_ids),
         "usage": usage,
         "finish_reason": finish_reason,
         "stream_text_chunks": len(token_times),
@@ -94,18 +113,33 @@ def main() -> None:
     parser.add_argument("--model", default="qwen38-gsq-rco-iq3s")
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--repetitions", type=int, default=2)
+    parser.add_argument("--prompt-mode", choices=("periodic", "random"),
+                        default="periodic")
+    parser.add_argument("--prompt-seed", type=int, default=20261025)
+    parser.add_argument("--vocab-size", type=int, default=248044)
     args = parser.parse_args()
 
-    prompt_hash = canonical_hash(PROMPT_IDS)
-    if prompt_hash != EXPECTED_HASH:
-        raise RuntimeError(f"prompt hash mismatch: {prompt_hash}")
+    if args.prompt_mode == "periodic":
+        prompt_hash = canonical_hash(PROMPT_IDS)
+        if prompt_hash != EXPECTED_HASH:
+            raise RuntimeError(f"prompt hash mismatch: {prompt_hash}")
+        prompts = [PROMPT_IDS] * (args.repetitions + 1)
+    else:
+        prompts = [
+            random_prompt(args.prompt_seed + index, args.vocab_size)
+            for index in range(args.repetitions + 1)
+        ]
+        prompt_hash = "per-request-random"
 
-    warmup = request(args.port, args.model, 8, "cdna2-2k512-warmup")
+    warmup = request(args.port, args.model, 8, "cdna2-2k512-warmup", prompts[0])
     runs = [
-        request(args.port, args.model, 512, f"cdna2-2k512-{index}")
+        request(args.port, args.model, 512, f"cdna2-2k512-{index}",
+                prompts[index + 1])
         for index in range(args.repetitions)
     ]
     result = {
+        "prompt_mode": args.prompt_mode,
+        "prompt_seed": args.prompt_seed if args.prompt_mode == "random" else None,
         "prompt_token_ids_sha256": prompt_hash,
         "warmup": warmup,
         "runs": runs,

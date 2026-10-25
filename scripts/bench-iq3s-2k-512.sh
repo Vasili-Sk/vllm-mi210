@@ -138,7 +138,10 @@ fi
 "$VENV/bin/python" "$ROOT/scripts/bench-2k-512.py" \
   --port "$PORT" \
   --output "$RESULT" \
-  --repetitions 2 | tee "$SCRATCH/client.log"
+  --repetitions 2 \
+  ${PROMPT_MODE:+--prompt-mode "$PROMPT_MODE"} \
+  ${PROMPT_SEED:+--prompt-seed "$PROMPT_SEED"} \
+  ${VOCAB_SIZE:+--vocab-size "$VOCAB_SIZE"} | tee "$SCRATCH/client.log"
 curl -fsS --max-time 10 "http://127.0.0.1:${PORT}/metrics" \
   >"$SCRATCH/metrics.prom" || true
 printf 'Result: %s\n' "$RESULT"
