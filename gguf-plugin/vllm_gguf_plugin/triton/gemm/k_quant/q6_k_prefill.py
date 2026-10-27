@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Opt-in native Q6_K BF16-MFMA dense prefill consumer for gfx90a."""
+"""Guarded native Q6_K BF16-MFMA dense prefill consumer for gfx90a."""
 
 from __future__ import annotations
 

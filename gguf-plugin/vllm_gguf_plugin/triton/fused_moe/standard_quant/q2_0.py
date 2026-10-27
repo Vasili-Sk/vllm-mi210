@@ -6,7 +6,7 @@ import torch
 import triton
 import triton.language as tl
 
-from ....settings import Q2PackedKernelSettings, boolean_setting
+from ....settings import Q2PackedKernelSettings
 from ...gemm.utils import GGML_TYPE_Q2_0, load_f16_from_u8
 from ..utils import (
     Q2_LAYOUT_ATTR,
@@ -15,11 +15,14 @@ from ..utils import (
     get_triton_moe_block_m,
     load_moe_token_info,
     load_moe_x_chunk,
+    q2_0_w2_packed_contract,
+    q2_0_w2_packed_prefill_enabled,
+    q2_0_weight_layout,
     require_q2_0_layout,
     run_triton_fused_moe_kernel,
 )
 
-# Opt-in aligned-plane Q2_0 path. See q2_0_packed_moe_kernel below.
+# Default aligned-plane Q2_0 path. See q2_0_packed_moe_kernel below.
 _Q2_PLANES_ATTR = "_gguf_q2_packed_planes"
 PACK_BLOCK_N = 64
 PACK_BLOCK_KB = 2
@@ -124,15 +127,20 @@ def ggml_moe_q2_0_triton(
     tokens: int,
 ) -> torch.Tensor:
     """Run selected Q2_0 experts without full-table dequantization."""
-    if boolean_setting(
-        "VLLM_GGUF_MOE_Q2_PACK",
-        False,
-        legacy_name="VLLM_GSQ_MOE_Q2_PACK",
-    ):
-        # The plane kernel serves every token count: decode (BLOCK_M from the
-        # per-type table) and the grouped prefill tile (BLOCK_M 8/16 above 64
-        # tokens). Prefill therefore reads the same planes as decode, so a
-        # prefill after a decode in one process stays consistent.
+    layout = q2_0_weight_layout(W)
+    use_packed_prefill = q2_0_w2_packed_prefill_enabled(
+        X, W, row, top_k, tokens
+    )
+    if layout == Q2_LAYOUT_PLANES:
+        # Repack destroys the interleaved storage. Keep decode on the same
+        # consumer after prefill, but only for the exact contract that caused
+        # the repack. An invalid later consumer must fail before launch.
+        if not q2_0_w2_packed_contract(X, W, row, top_k, tokens):
+            raise RuntimeError(
+                "plane-packed Q2_0 weights require the gfx90a Q2_0 W2 "
+                "contract: BF16 contiguous aligned X [tokens,640], uint8 "
+                "contiguous aligned W [512,2560,180], row=2560, top_k=1"
+            )
         return _ggml_moe_q2_0_packed(
             X,
             W,
@@ -143,8 +151,19 @@ def ggml_moe_q2_0_triton(
             top_k,
             tokens,
         )
-    # Shipped and k-block kernels read the 18-byte interleaved block. A slab
-    # that was re-pointed at aligned planes must never reach them.
+    if use_packed_prefill:
+        return _ggml_moe_q2_0_packed(
+            X,
+            W,
+            sorted_token_ids,
+            expert_ids,
+            num_tokens_post_padded,
+            row,
+            top_k,
+            tokens,
+        )
+    # The old kernel reads the 18-byte interleaved block. The kill switch and
+    # every unsupported input keep this safe fallback reachable.
     require_q2_0_layout(W, Q2_LAYOUT_INTERLEAVED, "q2_0_moe_kernel")
     return run_triton_fused_moe_kernel(
         q2_0_moe_kernel,
@@ -365,7 +384,14 @@ def _ggml_moe_q2_0_packed(
     top_k: int,
     tokens: int,
 ) -> torch.Tensor:
-    block_m = get_triton_moe_block_m(GGML_TYPE_Q2_0, tokens)
+    block_m = get_triton_moe_block_m(
+        GGML_TYPE_Q2_0,
+        tokens,
+        X=X,
+        W=W,
+        row=row,
+        top_k=top_k,
+    )
     _require_route_metadata_block_m(sorted_token_ids, expert_ids, block_m)
     qs, scales, _experts, k_blocks = _q2_packed_planes(W, row)
     num_valid_tokens = tokens * top_k

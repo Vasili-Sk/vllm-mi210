@@ -69,6 +69,7 @@ _CANONICAL_MFMA_FLAGS = [
     "VLLM_GGUF_IQ3XXS_PREFILL_MFMA",
     "VLLM_GGUF_IQ3S_PREFILL_MFMA",
     "VLLM_GGUF_IQ4XS_PREFILL_MFMA",
+    "VLLM_GGUF_MOE_Q2_PACK",
     "VLLM_GGUF_IQ4NL_W2_PREFILL_MFMA",
 ]
 _LEGACY_MFMA_FLAGS = [name.replace("VLLM_GGUF_", "VLLM_GSQ_")
@@ -79,6 +80,7 @@ _MFMA_READERS = [
     "iq3_xxs_prefill_mfma",
     "iq3_s_prefill_mfma",
     "iq4_xs_prefill_mfma",
+    "q2_0_w2_packed",
     "iq4_nl_w2_prefill_mfma",
 ]
 
@@ -100,12 +102,19 @@ def _isolated_settings_code(after_import: str) -> str:
 @pytest.mark.parametrize(
     "canonical,legacy,expected",
     [
+        (None, None, "1"),
         ("true", None, "1"),
         ("false", None, "0"),
         (None, "1", "1"),
         ("0", "1", "0"),
     ],
-    ids=["canonical-true", "canonical-false", "legacy-alias", "precedence"],
+    ids=[
+        "default-on",
+        "canonical-true",
+        "canonical-false",
+        "legacy-alias",
+        "precedence",
+    ],
 )
 def test_mfma_flags_are_normalized_once_at_import(
     canonical, legacy, expected
@@ -141,10 +150,15 @@ def test_dispatch_and_route_metadata_share_cached_flag_readers():
     assert moe_utils.iq3_xxs_prefill_mfma is settings.iq3_xxs_prefill_mfma
     assert moe_utils.iq3_s_prefill_mfma is settings.iq3_s_prefill_mfma
     assert moe_utils.iq4_xs_prefill_mfma is settings.iq4_xs_prefill_mfma
+    assert moe_utils.q2_0_w2_packed is settings.q2_0_w2_packed
     assert (
         moe_utils.iq4_nl_w2_prefill_mfma
         is settings.iq4_nl_w2_prefill_mfma
     )
+
+
+def test_all_seven_prefill_kill_switches_default_on():
+    assert all(getattr(settings, name)() for name in _MFMA_READERS)
 
 
 @pytest.mark.parametrize("name", _CANONICAL_MFMA_FLAGS)
@@ -292,6 +306,49 @@ def test_fused_moe_realigns_w1_and_w2_independently(
     assert calls == [16, 8]
 
 
+@pytest.mark.parametrize(
+    "module,guard_name,entry_name,old_kernel_name",
+    [
+        (iq2_s, "iq2_s_prefill_mfma_enabled", "ggml_moe_iq2_s_triton",
+         "iq2_s_moe_kernel"),
+        (iq3_xxs, "iq3_xxs_prefill_mfma_enabled", "ggml_moe_iq3_xxs_triton",
+         "iq3_xxs_moe_kernel"),
+        (iq3_s, "iq3_s_prefill_mfma_enabled", "ggml_moe_iq3_s_triton",
+         "iq3_s_moe_kernel"),
+        (iq4_xs, "iq4_xs_prefill_mfma_enabled", "ggml_moe_iq4_xs_triton",
+         "iq4_xs_moe_kernel"),
+        (iq4_nl, "iq4_nl_w2_prefill_enabled", "ggml_moe_iq4_nl_triton",
+         "iq4_nl_moe_kernel"),
+    ],
+)
+def test_explicit_off_uses_old_routed_kernel(
+    monkeypatch, module, guard_name, entry_name, old_kernel_name
+):
+    monkeypatch.setattr(module, guard_name, lambda *_args: False)
+    calls = []
+    monkeypatch.setattr(
+        module,
+        "_run_kernel",
+        lambda kernel, *_args, **kwargs: calls.append((kernel, kwargs)) or "old",
+    )
+    entry = getattr(module, entry_name)
+    assert entry(*([SimpleNamespace()] * 5), 2560, 1, 2048) == "old"
+    assert calls[0][0] is getattr(module, old_kernel_name)
+    assert calls[0][1]["block_m"] == 4
+
+
+def test_q6_explicit_off_uses_old_dispatch(monkeypatch):
+    monkeypatch.setattr(ops, "q6_k_prefill_mfma", lambda: False)
+    monkeypatch.setattr(ops, "_cuda_gemm_kernel_available", lambda *_args: False)
+    monkeypatch.setattr(ops, "ggml_mul_mat_a8_triton", lambda *_args: "old")
+    assert ops.ggml_mul_mat_a8(
+        FakeTensor((512, 2100), torch.uint8),
+        FakeTensor((65, 2560), torch.bfloat16),
+        GGML_TYPE_Q6_K,
+        512,
+    ) == "old"
+
+
 def test_iq4_nl_w2_guard_and_dispatch(monkeypatch):
     monkeypatch.setattr(moe_utils, "iq4_nl_w2_prefill_mfma", lambda: True)
     monkeypatch.setattr(moe_utils, "is_gfx90a_tensor", lambda _tensor: True)
@@ -325,19 +382,78 @@ def test_q6_dense_guard_and_shape_table(monkeypatch):
     assert (512, 2560) in SHAPE_GEOMETRY
 
 
-def test_packed_q2_w2_contract(monkeypatch):
+def test_packed_q2_w2_contract_is_default_on_and_exact(monkeypatch):
     monkeypatch.setenv("VLLM_GGUF_PREFILL_W2_BLOCK_M", "16")
-    monkeypatch.setenv("VLLM_GGUF_MOE_Q2_PACK", "1")
+    monkeypatch.setattr(moe_utils, "q2_0_w2_packed", lambda: True)
+    monkeypatch.setattr(moe_utils, "is_gfx90a_tensor", lambda _tensor: True)
+    x = FakeTensor((20480, 640), torch.bfloat16)
     weight = FakeTensor((512, 2560, 180), torch.uint8)
-    assert moe_utils.get_triton_moe_block_m(GGML_TYPE_Q2_0, 2048) == 16
+    assert moe_utils.q2_0_w2_packed_prefill_enabled(
+        x, weight, 2560, 1, 20480
+    )
+    assert moe_utils.get_triton_moe_block_m(
+        GGML_TYPE_Q2_0,
+        20480,
+        X=x,
+        W=weight,
+        row=2560,
+        top_k=1,
+    ) == 16
+    assert not moe_utils.q2_0_w2_packed_prefill_enabled(
+        FakeTensor((20480, 641), torch.bfloat16), weight, 2560, 1, 20480
+    )
+    assert not moe_utils.q2_0_w2_packed_prefill_enabled(
+        x, FakeTensor((512, 1280, 180), torch.uint8), 1280, 1, 20480
+    )
+    assert not moe_utils.q2_0_w2_packed_prefill_enabled(
+        x, weight, 2560, 2, 20480
+    )
+    assert not moe_utils.q2_0_w2_packed_prefill_enabled(
+        FakeTensor((20480, 640), torch.float16), weight, 2560, 1, 20480
+    )
 
+
+def test_packed_q2_default_dispatch_and_explicit_off_fallback(monkeypatch):
     q2_0 = standard_quant.q2_0
+    x = FakeTensor((20480, 640), torch.bfloat16)
+    weight = FakeTensor((512, 2560, 180), torch.uint8)
     monkeypatch.setattr(q2_0, "_ggml_moe_q2_0_packed", lambda *_args: "packed")
+    monkeypatch.setattr(
+        q2_0, "q2_0_w2_packed_prefill_enabled", lambda *_args: True
+    )
     assert q2_0.ggml_moe_q2_0_triton(
-        object(), weight, object(), object(), object(), 2560, 1, 20480
+        x, weight, object(), object(), object(), 2560, 1, 20480
     ) == "packed"
 
+    monkeypatch.setattr(
+        q2_0, "q2_0_w2_packed_prefill_enabled", lambda *_args: False
+    )
+    monkeypatch.setattr(q2_0, "require_q2_0_layout", lambda *_args: None)
+    monkeypatch.setattr(
+        q2_0, "run_triton_fused_moe_kernel", lambda *_args, **_kwargs: "old"
+    )
+    assert q2_0.ggml_moe_q2_0_triton(
+        x, weight, object(), object(), object(), 2560, 1, 20480
+    ) == "old"
+
+
+def test_packed_q2_decode_keeps_valid_consumer_after_repack(monkeypatch):
+    q2_0 = standard_quant.q2_0
+    x = FakeTensor((1, 640), torch.bfloat16)
+    weight = FakeTensor((512, 2560, 180), torch.uint8)
     setattr(weight, moe_utils.Q2_LAYOUT_ATTR, moe_utils.Q2_LAYOUT_PLANES)
+    monkeypatch.setattr(q2_0, "q2_0_w2_packed_contract", lambda *_args: True)
+    monkeypatch.setattr(q2_0, "_ggml_moe_q2_0_packed", lambda *_args: "packed")
+    assert q2_0.ggml_moe_q2_0_triton(
+        x, weight, object(), object(), object(), 2560, 1, 1
+    ) == "packed"
+
+    monkeypatch.setattr(q2_0, "q2_0_w2_packed_contract", lambda *_args: False)
+    with pytest.raises(RuntimeError, match="plane-packed Q2_0 weights require"):
+        q2_0.ggml_moe_q2_0_triton(
+            x, weight, object(), object(), object(), 1280, 1, 1
+        )
+
     with pytest.raises(RuntimeError, match="stored in the 'planes' layout"):
         moe_utils.require_q2_0_layout(
             weight, moe_utils.Q2_LAYOUT_INTERLEAVED, "negative control"
@@ -398,7 +514,9 @@ def test_q2_route_metadata_rejects_block_m_mismatch():
 
 def test_q2_interleaved_dispatch_requires_strict_metadata(monkeypatch):
     q2_0 = standard_quant.q2_0
-    monkeypatch.setattr(q2_0, "boolean_setting", lambda *_args, **_kwargs: False)
+    monkeypatch.setattr(
+        q2_0, "q2_0_w2_packed_prefill_enabled", lambda *_args: False
+    )
     monkeypatch.setattr(q2_0, "require_q2_0_layout", lambda *_args: None)
     calls = []
     monkeypatch.setattr(
@@ -494,7 +612,7 @@ def test_q2_real_route_metadata_contract(
 @pytest.mark.parametrize(
     "logical_m,routed_rows", [(64, 640), (65, 650), (130, 1300)]
 )
-def test_q2_old_block4_metadata_rejected_before_consumer_side_effects(
+def test_q2_explicit_off_accepts_old_block4_metadata_without_repack(
     monkeypatch, logical_m, routed_rows
 ):
     from vllm.model_executor.layers.fused_moe.fused_moe import (
@@ -514,35 +632,20 @@ def test_q2_old_block4_metadata_rejected_before_consumer_side_effects(
     weight = torch.zeros((8, 1, 18), dtype=torch.uint8, device="cuda")
     q2_0 = standard_quant.q2_0
 
-    monkeypatch.setattr(q2_0, "boolean_setting", lambda *_args, **_kwargs: False)
-    with pytest.raises(ValueError, match="route metadata BLOCK_M mismatch"):
-        q2_0.ggml_moe_q2_0_triton(
-            x,
-            weight,
-            sorted_ids,
-            expert_ids,
-            num_tokens_post_pad,
-            1,
-            1,
-            routed_rows,
-        )
-
-    repack_calls = []
     monkeypatch.setattr(
-        q2_0,
-        "_q2_packed_planes",
-        lambda *_args: repack_calls.append(True),
+        q2_0, "q2_0_w2_packed_prefill_enabled", lambda *_args: False
     )
-    with pytest.raises(ValueError, match="route metadata BLOCK_M mismatch"):
-        q2_0._ggml_moe_q2_0_packed(
-            x,
-            weight,
-            sorted_ids,
-            expert_ids,
-            num_tokens_post_pad,
-            1,
-            1,
-            routed_rows,
-        )
-    assert repack_calls == []
+    result = q2_0.ggml_moe_q2_0_triton(
+        x,
+        weight,
+        sorted_ids,
+        expert_ids,
+        num_tokens_post_pad,
+        1,
+        1,
+        routed_rows,
+    )
+    torch.cuda.synchronize()
+    assert result.shape == (routed_rows, 1)
     assert not hasattr(weight, q2_0._Q2_PLANES_ATTR)
+    assert moe_utils.q2_0_weight_layout(weight) == moe_utils.Q2_LAYOUT_INTERLEAVED

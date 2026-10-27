@@ -104,68 +104,80 @@ def prefill_w2_block_m() -> int:
 
 
 @dataclass(frozen=True)
-class _PrefillMfmaSettings:
+class _PrefillSettings:
     q6_k: bool
     iq2_s: bool
     iq3_xxs: bool
     iq3_s: bool
     iq4_xs: bool
+    q2_0_w2: bool
     iq4_nl_w2: bool
 
 
-_PREFILL_MFMA_SETTINGS = _PrefillMfmaSettings(
+# These settings are kill switches. Strict dispatch guards decide whether an
+# input is eligible. A value of 0 keeps the previous implementation reachable.
+_PREFILL_SETTINGS = _PrefillSettings(
     q6_k=boolean_setting(
         "VLLM_GGUF_Q6K_PREFILL_MFMA",
-        False,
+        True,
         legacy_name="VLLM_GSQ_Q6K_PREFILL_MFMA",
     ),
     iq2_s=boolean_setting(
         "VLLM_GGUF_IQ2S_PREFILL_MFMA",
-        False,
+        True,
         legacy_name="VLLM_GSQ_IQ2S_PREFILL_MFMA",
     ),
     iq3_xxs=boolean_setting(
         "VLLM_GGUF_IQ3XXS_PREFILL_MFMA",
-        False,
+        True,
         legacy_name="VLLM_GSQ_IQ3XXS_PREFILL_MFMA",
     ),
     iq3_s=boolean_setting(
         "VLLM_GGUF_IQ3S_PREFILL_MFMA",
-        False,
+        True,
         legacy_name="VLLM_GSQ_IQ3S_PREFILL_MFMA",
     ),
     iq4_xs=boolean_setting(
         "VLLM_GGUF_IQ4XS_PREFILL_MFMA",
-        False,
+        True,
         legacy_name="VLLM_GSQ_IQ4XS_PREFILL_MFMA",
+    ),
+    q2_0_w2=boolean_setting(
+        "VLLM_GGUF_MOE_Q2_PACK",
+        True,
+        legacy_name="VLLM_GSQ_MOE_Q2_PACK",
     ),
     iq4_nl_w2=boolean_setting(
         "VLLM_GGUF_IQ4NL_W2_PREFILL_MFMA",
-        False,
+        True,
         legacy_name="VLLM_GSQ_IQ4NL_W2_PREFILL_MFMA",
     ),
 )
 
 
 def q6_k_prefill_mfma() -> bool:
-    return _PREFILL_MFMA_SETTINGS.q6_k
+    return _PREFILL_SETTINGS.q6_k
 
 
 def iq2_s_prefill_mfma() -> bool:
-    return _PREFILL_MFMA_SETTINGS.iq2_s
+    return _PREFILL_SETTINGS.iq2_s
 
 
 def iq3_xxs_prefill_mfma() -> bool:
-    return _PREFILL_MFMA_SETTINGS.iq3_xxs
+    return _PREFILL_SETTINGS.iq3_xxs
 
 
 def iq3_s_prefill_mfma() -> bool:
-    return _PREFILL_MFMA_SETTINGS.iq3_s
+    return _PREFILL_SETTINGS.iq3_s
 
 
 def iq4_xs_prefill_mfma() -> bool:
-    return _PREFILL_MFMA_SETTINGS.iq4_xs
+    return _PREFILL_SETTINGS.iq4_xs
+
+
+def q2_0_w2_packed() -> bool:
+    return _PREFILL_SETTINGS.q2_0_w2
 
 
 def iq4_nl_w2_prefill_mfma() -> bool:
-    return _PREFILL_MFMA_SETTINGS.iq4_nl_w2
+    return _PREFILL_SETTINGS.iq4_nl_w2

@@ -101,8 +101,8 @@ def _fused_moe_gguf(
             num_tokens,
         )
         out = act(out)
-        # Re-align only W2 for the opt-in GSQ prefill tile. W1 keeps its
-        # faster four-route tile. Decode keeps the original alignment.
+        # Re-align only W2 when its exact prefill guard selects a wider tile.
+        # W1 keeps its own tile. Decode keeps the original alignment.
         w2_block_size = ops.ggml_moe_get_block_size(
             weight_type2,
             num_tokens * top_k,

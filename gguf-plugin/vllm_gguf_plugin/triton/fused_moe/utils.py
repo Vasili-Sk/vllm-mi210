@@ -14,6 +14,7 @@ from ...settings import (
     iq4_nl_w2_prefill_mfma,
     iq4_xs_prefill_mfma,
     prefill_w2_block_m,
+    q2_0_w2_packed,
 )
 from ..platform import is_gfx90a_tensor
 from ..gemm.utils import (
@@ -85,7 +86,7 @@ TRITON_MOE_BLOCK_M_BY_TYPE: dict[int, int] = {
 #   "interleaved" - the GGUF on-disk form, 18 bytes per 64 values
 #                   ([scales:2][qs:16]), read by the shipped kernels and by the
 #                   native MoE vector kernel.
-#   "planes"      - the aligned packed form written by the opt-in Q2_0 repack:
+#   "planes"      - the aligned packed form written by the eligible Q2_0 repack:
 #                   a 16-byte quant plane plus a scale plane, in the same byte
 #                   count, with the tensor re-pointed at it.
 # A kernel must never read a slab in a layout it does not own. The repack keeps
@@ -103,7 +104,7 @@ def moe_output_buffer(
 
     The MoE kernels store every valid (route, row) element, so the buffer needs
     no zero fill. A zero fill is one extra kernel launch per call. Keep the old
-    behaviour behind VLLM_GSQ_NO_REDUNDANT_ZEROS=0 for a matched A/B.
+    behavior behind VLLM_GSQ_NO_REDUNDANT_ZEROS=0 for a matched A/B.
     """
     if not boolean_setting(
         "VLLM_GGUF_NO_REDUNDANT_ZEROS",
@@ -237,6 +238,51 @@ def iq4_nl_w2_prefill_enabled(
     )
 
 
+def q2_0_w2_packed_contract(
+    X: torch.Tensor | None,
+    W: torch.Tensor | None,
+    row: int | None,
+    top_k: int | None,
+    tokens: int | None,
+) -> bool:
+    """Check the exact gfx90a Q2_0 W2 model and storage contract."""
+    if None in (row, top_k, tokens) or X is None or W is None:
+        return False
+    if int(top_k) != 1:
+        return False
+    if not is_gfx90a_tensor(X) or W.device != X.device:
+        return False
+    if X.dtype is not torch.bfloat16 or X.dim() != 2:
+        return False
+    if W.dtype is not torch.uint8 or W.dim() != 3:
+        return False
+    if not X.is_contiguous() or not W.is_contiguous():
+        return False
+    if X.data_ptr() % 16 != 0 or W.data_ptr() % 16 != 0:
+        return False
+    return (
+        tuple(X.shape) == (int(tokens), 640)
+        and int(row) == 2560
+        and tuple(W.shape) == (512, 2560, 180)
+    )
+
+
+def q2_0_w2_packed_prefill_enabled(
+    X: torch.Tensor | None,
+    W: torch.Tensor | None,
+    row: int | None,
+    top_k: int | None,
+    tokens: int | None,
+) -> bool:
+    """Select plane repack only for the intended prefill operation."""
+    return (
+        q2_0_w2_packed()
+        and tokens is not None
+        and int(tokens) > 64
+        and q2_0_w2_packed_contract(X, W, row, top_k, tokens)
+    )
+
+
 def get_triton_moe_block_m(
     quant_type: int,
     tokens: int | None = None,
@@ -247,7 +293,9 @@ def get_triton_moe_block_m(
     top_k: int | None = None,
 ) -> int:
     quant_type = int(quant_type)
-    if tokens is not None and int(tokens) > 64 and quant_type == GGML_TYPE_Q2_0:
+    if quant_type == GGML_TYPE_Q2_0 and q2_0_w2_packed_prefill_enabled(
+        X, W, row, top_k, tokens
+    ):
         return prefill_w2_block_m()
     eligibility = {
         GGML_TYPE_IQ2_S: (iq2_s_prefill_mfma_enabled, 16),
