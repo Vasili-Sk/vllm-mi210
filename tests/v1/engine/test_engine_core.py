@@ -638,6 +638,21 @@ def test_dp_sync_interval_default_is_16():
     assert ParallelConfig.dp_sync_interval == 16
 
 
+@pytest.mark.parametrize(
+    ("interval", "current_step", "expected"),
+    [(1, 0, False), (1, 7, False), (4, 0, False), (4, 1, True), (4, 4, False)],
+)
+def test_single_rank_prefill_schedule_interval_is_explicit(
+    interval: int, current_step: int, expected: bool
+):
+    """The single-rank core honors an explicit cadence and defaults off."""
+    core = object.__new__(EngineCore)
+    core.scheduler = MagicMock()
+    core.scheduler.scheduler_config.prefill_schedule_interval = interval
+    core.scheduler.current_step = current_step
+    assert EngineCore._should_throttle_prefills(core) is expected
+
+
 @pytest.mark.parametrize("dp_sync_interval", [32, 16])
 def test_dp_sync_interval_normal_wave(monkeypatch, dp_sync_interval: int):
     """First all-reduce of a wave after one step, then every N."""

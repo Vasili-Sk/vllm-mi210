@@ -601,9 +601,14 @@ class EngineCore:
             eco.scheduler_stats.iteration_details = iteration_details
 
     def _should_throttle_prefills(self) -> bool:
-        """Whether to defer new prefills this step (DP prefill balancing).
-        Overridden by the DP engine core; never throttles otherwise."""
-        return False
+        """Whether this step is outside the explicit prefill cadence.
+
+        The scheduler only acts on this signal while decode work is active,
+        so an idle engine or a prefill-only workload retains normal prefill
+        throughput. The default interval of one preserves upstream behavior.
+        """
+        interval = self.scheduler.scheduler_config.prefill_schedule_interval
+        return interval > 1 and self.scheduler.current_step % interval != 0
 
     def step(self) -> tuple[dict[int, EngineCoreOutputs], bool]:
         """Schedule, execute, and make output.
