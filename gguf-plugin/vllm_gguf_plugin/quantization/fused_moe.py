@@ -21,7 +21,7 @@ from vllm.model_executor.layers.fused_moe.fused_moe_method_base import (
 from vllm.model_executor.utils import set_weight_attrs
 from vllm.utils.torch_utils import direct_register_custom_op
 
-from .. import ops
+from .. import iq4nl, ops
 from ..triton.fused_moe.interface import (
     TRITON_MOE_SUPPORTED_TYPES,
 )
@@ -142,8 +142,8 @@ def _fused_moe_gguf(
         out = ops.ggml_moe_a8_vec(x, w1, topk_ids, top_k, weight_type, N, num_tokens)
         out = act(out)
 
-        out = ops.ggml_moe_a8_vec(
-            out, w2, topk_ids, 1, weight_type2, w2.shape[1], num_tokens * top_k
+        out = iq4nl.routed_w2(
+            out, w2, topk_ids, weight_type2, num_tokens, top_k
         )
         out = out.reshape(num_tokens, top_k, w2.shape[1]).mul_(
             topk_weights.view(num_tokens, top_k, 1)
@@ -290,6 +290,9 @@ class GGUFMoEMethod(FusedMoEMethodBase):
         )
         set_weight_attrs(w2_weight_type, extra_weight_attrs)
         layer.register_parameter("w2_weight_type", w2_weight_type)
+
+    def process_weights_after_loading(self, layer: torch.nn.Module):
+        iq4nl.prepare(layer.w2_weight, layer.w2_weight_type.weight_type)
 
     def get_fused_moe_quant_config(
         self, layer: torch.nn.Module

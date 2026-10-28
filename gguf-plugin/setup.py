@@ -41,6 +41,28 @@ if _should_build_extension():
         # hipcc (ROCm 7.x) rejects nvcc-only flags like --use_fast_math.
         nvcc_args.insert(2, "--use_fast_math")
 
+    class GGUFBuildExtension(BuildExtension):
+        def build_extensions(self):
+            if is_rocm:
+                from iq4nl_build import build_object
+
+                generated = build_object(
+                    pathlib.Path(self.build_temp).resolve() / "iq4nl"
+                )
+                for extension in self.extensions:
+                    if extension.name == "vllm_gguf_plugin._C_iq4nl":
+                        extension.include_dirs.append(str(generated))
+            super().build_extensions()
+
+    iq4nl_extensions = []
+    if is_rocm:
+        iq4nl_extensions.append(CUDAExtension(
+            name="vllm_gguf_plugin._C_iq4nl",
+            sources=["vllm_gguf_plugin/csrc/iq4nl_host.cpp"],
+            py_limited_api=True,
+            extra_compile_args={"cxx": ["-O3", "-std=c++17", "-DUSE_CUDA"]},
+        ))
+
     setup_kwargs.update(
         ext_modules=[
             CUDAExtension(
@@ -59,8 +81,8 @@ if _should_build_extension():
                     "nvcc": nvcc_args,
                 },
             )
-        ],
-        cmdclass={"build_ext": BuildExtension},
+        ] + iq4nl_extensions,
+        cmdclass={"build_ext": GGUFBuildExtension},
         options={"bdist_wheel": {"py_limited_api": "cp310"}},
     )
 

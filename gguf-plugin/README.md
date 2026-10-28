@@ -83,6 +83,38 @@ Set `--model-loader-extra-config '{"mmap_gpu":false}'` to disable direct copies.
 
 See [GGUF loading](docs/loading.md) for options, memory bounds, and test commands.
 
+## Experimental gfx90a IQ4_NL routed W2
+
+`VLLM_GGUF_IQ4NL_M1_BF16=1` opts into the native BF16 consumer for logical
+one-token/top-k-10 routed W2 only. The default is **0** (reference/rollback).
+The native backend switch must also remain enabled. Unsupported inputs and an
+unavailable optional implementation keep the existing dispatch. Invalid Boolean
+values fail at import. Shared experts, PLE, other quants and other logical M
+values are not selected.
+
+The consumer reads unchanged interleaved GGUF bytes: 18 bytes per 32 weights,
+360 bytes per K=640 row, stored byte factor 1.000000. It accepts contiguous
+BF16 `[10,640]` activations, uint8 `[512,2560,360]` weights and int32 `[1,10]`
+route IDs on one gfx90a device. Output is BF16 `[10,2560]` before the existing
+routing-weight multiplication and MoE reduction. Negative-ID clamping keeps
+`VLLM_GGUF_MOE_CLAMP_IDS` semantics; raw invalid IDs produce zeros.
+
+ROCm builds compile the device source in isolation with strict FP32 denormal
+handling and contraction disabled, check its executed-body/descriptor/metadata
+hashes, and embed the code object in a separate host extension. No runtime
+compiler, external artifact path, repack or preparation kernel is needed.
+Weight finalization resolves the module before graph capture. A codegen change
+fails the build and requires full independent kernel review.
+
+The accepted arithmetic repair is substantial: it uses two complementary
+exponent channels (80 rather than 40 BF16 MFMA instructions), 41 rather than
+34 VGPRs, and a 17,848-byte rather than 5,704-byte symbol. The channels are
+internal arithmetic, not an activation repack. The supported numerical domain
+is finite BF16 inputs/finite binary16 scales without overflowing contributing
+arithmetic; signed-zero summation signs are not promised. Standalone kernel
+review does not establish engine verification, production approval or a shipped
+default. Independent integration review remains required.
+
 ## Tested model coverage
 
 The plugin uses vLLM's model implementations and a generic GGUF weight
