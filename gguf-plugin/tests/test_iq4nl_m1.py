@@ -104,3 +104,59 @@ def test_flag_is_validated_once_before_capture(value, expected):
         assert result.returncode == 0, result.stderr
         assert f"enabled {expected}" in result.stdout
         assert f"cached {expected}" in result.stdout
+
+
+def test_enabled_missing_extension_keeps_reference_import():
+    """An optional implementation must not make feature-on imports fatal."""
+    code = '''
+import importlib.abc
+import sys
+class MissingExtension(importlib.abc.MetaPathFinder):
+    def find_spec(self, fullname, path, target=None):
+        if fullname == 'vllm_gguf_plugin._C_iq4nl':
+            raise ImportError('test: optional extension unavailable')
+sys.meta_path.insert(0, MissingExtension())
+from vllm_gguf_plugin import iq4nl
+assert iq4nl._ENABLED and not iq4nl._AVAILABLE
+print('reference import preserved')
+'''
+    result = subprocess.run(
+        [sys.executable, "-c", code],
+        env={**os.environ, "VLLM_GGUF_IQ4NL_M1_BF16": "1"},
+        capture_output=True, text=True, timeout=60,
+    )
+    assert result.returncode == 0, result.stderr
+    assert "reference import preserved" in result.stdout
+    assert "implementation unavailable" in result.stderr
+
+
+@pytest.mark.parametrize("data", [b"", b"\x7fELF\x02\x01", bytes(64)])
+def test_build_guard_rejects_truncated_elf(data):
+    """Fail clearly before trusting any file-provided ELF length."""
+    import importlib.util
+    from pathlib import Path
+
+    path = Path(__file__).parents[1] / "iq4nl_build.py"
+    spec = importlib.util.spec_from_file_location("iq4nl_build_test", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    with pytest.raises(RuntimeError, match="ELF64"):
+        module.verify_object(data)
+
+
+def test_build_guard_bounds_section_table():
+    import importlib.util
+    import struct
+    from pathlib import Path
+
+    path = Path(__file__).parents[1] / "iq4nl_build.py"
+    spec = importlib.util.spec_from_file_location("iq4nl_build_test", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    data = bytearray(64)
+    data[:6] = b"\x7fELF\x02\x01"
+    struct.pack_into("<H", data, 18, 224)
+    struct.pack_into("<Q", data, 40, 64)
+    struct.pack_into("<HHH", data, 58, 64, 65535, 0)
+    with pytest.raises(RuntimeError, match="section table"):
+        module.verify_object(bytes(data))

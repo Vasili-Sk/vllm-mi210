@@ -14,12 +14,16 @@ SYMBOL_SHA = "138b33a079e4dfca09f1e02eff035b68290cf8cbf808b6b9b6f7cf6cd46b303c"
 
 def verify_object(data: bytes) -> None:
     """Reject codegen drift rather than transfer verification by source similarity."""
-    if data[:6] != b"\x7fELF\x02\x01":
+    if len(data) < 64 or data[:6] != b"\x7fELF\x02\x01":
         raise RuntimeError("IQ4_NL requires an ELF64 little-endian code object")
     header = struct.unpack_from("<16sHHIQQQIHHHHHH", data)
     offset, entry_size, count, names_index = (
         header[6], header[11], header[12], header[13]
     )
+    if (header[2] != 224 or entry_size != 64 or not count or
+            names_index >= count or offset > len(data) or
+            count > (len(data) - offset) // entry_size):
+        raise RuntimeError("IQ4_NL invalid AMDGPU ELF section table")
     sections = [struct.unpack_from("<IIQQQQIIQQ", data, offset + i * entry_size)
                 for i in range(count)]
 
@@ -37,6 +41,8 @@ def verify_object(data: bytes) -> None:
     }
     matched_sections = set()
     for section in sections:
+        if section[0] >= len(names):
+            raise RuntimeError("IQ4_NL invalid ELF section name")
         name = names[section[0]:].split(b"\0", 1)[0]
         if name in required_sections and (
             hashlib.sha256(contents(section)).hexdigest() == required_sections[name]
@@ -45,14 +51,25 @@ def verify_object(data: bytes) -> None:
         if name == b".text":
             found_text = hashlib.sha256(contents(section)).hexdigest() == TEXT_SHA
         if section[1] == 2:
+            if section[6] >= count or section[9] != 24:
+                raise RuntimeError("IQ4_NL invalid ELF symbol table")
             strings = contents(sections[section[6]])
             table = contents(section)
-            for at in range(0, len(table), section[9]):
+            if len(table) % 24:
+                raise RuntimeError("IQ4_NL truncated ELF symbol table")
+            for at in range(0, len(table), 24):
                 n, _, _, index, value, size = struct.unpack_from("<IBBHQQ", table, at)
+                if n >= len(strings):
+                    raise RuntimeError("IQ4_NL invalid ELF symbol name")
                 if strings[n:].split(b"\0", 1)[0] == b"c195_iq4nl_m1_w2":
+                    if index >= count:
+                        raise RuntimeError("IQ4_NL invalid ELF symbol section")
                     target = sections[index]
                     start = value - target[3]
-                    body = contents(target)[start:start + size]
+                    payload = contents(target)
+                    if start < 0 or start > len(payload) or size > len(payload) - start:
+                        raise RuntimeError("IQ4_NL invalid ELF symbol extent")
+                    body = payload[start:start + size]
                     found_symbol = (size == 17848 and
                                     hashlib.sha256(body).hexdigest() == SYMBOL_SHA)
     if not found_text or not found_symbol or matched_sections != set(required_sections):
