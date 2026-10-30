@@ -285,7 +285,7 @@ class TestIsGGUF:
 
 class TestExtractLMHeadFromGGUF:
     @patch("vllm_gguf_plugin.gguf_utils.check_gguf_file", return_value=True)
-    @patch("vllm_gguf_plugin.gguf_utils.gguf.GGUFReader")
+    @patch("vllm_gguf_plugin.gguf_utils.get_gguf_reader")
     def test_matches_only_exact_output_weight(self, mock_reader_cls, _mock_check):
         mock_reader_cls.return_value.tensors = [
             type("Tensor", (), {"name": "blk.0.attn_output.weight"})(),
@@ -295,7 +295,7 @@ class TestExtractLMHeadFromGGUF:
         assert not extract_lm_head_from_gguf("/tmp/model.gguf")
 
     @patch("vllm_gguf_plugin.gguf_utils.check_gguf_file", return_value=True)
-    @patch("vllm_gguf_plugin.gguf_utils.gguf.GGUFReader")
+    @patch("vllm_gguf_plugin.gguf_utils.get_gguf_reader")
     def test_detects_exact_output_weight(self, mock_reader_cls, _mock_check):
         mock_reader_cls.return_value.tensors = [
             type("Tensor", (), {"name": "blk.0.attn_output.weight"})(),
@@ -303,3 +303,92 @@ class TestExtractLMHeadFromGGUF:
         ]
 
         assert extract_lm_head_from_gguf("/tmp/model.gguf")
+
+
+def _write_index_fixture(path, endian, tag="first"):
+    import gguf
+    import numpy as np
+
+    writer = gguf.GGUFWriter(str(path), "llama", endianess=endian)
+    writer.add_name(tag)
+    writer.add_token_list(["alpha", "β", "", "gamma"])
+    writer.add_token_types([1, 2, 3, 1])
+    writer.add_token_merges(["a b", "c d"])
+    writer.add_array("qwen4exp.ple.layers", [0, 3])
+    writer.add_tensor("output.weight", np.arange(8, dtype=np.float32).reshape(2, 4))
+    writer.write_header_to_file()
+    writer.write_kv_data_to_file()
+    writer.write_tensors_to_file()
+    writer.close()
+
+
+@pytest.mark.parametrize("big_endian", [False, True])
+def test_index_preserves_metadata_and_shared_read_only_tensor_views(
+    tmp_path, big_endian
+):
+    import gguf
+    import numpy as np
+
+    from vllm_gguf_plugin.reader import get_gguf_reader
+
+    path = tmp_path / "index.gguf"
+    endian = gguf.GGUFEndian.BIG if big_endian else gguf.GGUFEndian.LITTLE
+    _write_index_fixture(path, endian)
+    candidate = get_gguf_reader(path)
+    assert get_gguf_reader(path) is candidate
+    assert candidate.data.mode == "r"
+    tokens = candidate.get_field("tokenizer.ggml.tokens")
+    assert tokens._field is None
+    assert len(tokens.data) == 4
+    assert tokens._field is None
+    reference = gguf.GGUFReader(path)
+    assert candidate.data_offset == reference.data_offset
+    assert list(candidate.fields) == list(reference.fields)
+    for name, original in reference.fields.items():
+        field = candidate.fields[name]
+        assert field.types == original.types
+        assert field.offset == original.offset
+        assert list(field.data) == original.data
+        assert field.contents() == original.contents()
+        for actual, expected in zip(field.parts, original.parts):
+            np.testing.assert_array_equal(actual, expected)
+    tensor = candidate.tensors[0]
+    np.testing.assert_array_equal(tensor.data, reference.tensors[0].data)
+    assert tensor.data_offset == reference.tensors[0].data_offset
+    assert np.shares_memory(tensor.data, candidate.data)
+    assert not tensor.data.flags.writeable
+    with pytest.raises(ValueError):
+        tensor.data[0, 0] = 7
+
+
+def test_index_cache_reloads_a_replaced_file(tmp_path):
+    import os
+
+    import gguf
+
+    from vllm_gguf_plugin.reader import get_gguf_reader
+
+    path = tmp_path / "model.gguf"
+    replacement = tmp_path / "replacement.gguf"
+    _write_index_fixture(path, gguf.GGUFEndian.LITTLE)
+    first = get_gguf_reader(path)
+    _write_index_fixture(replacement, gguf.GGUFEndian.LITTLE, "second")
+    os.replace(replacement, path)
+    second = get_gguf_reader(path)
+    assert second is not first
+    assert first.get_field("general.name").contents() == "first"
+    assert second.get_field("general.name").contents() == "second"
+
+
+def test_index_rejects_a_truncated_lazy_string_array(tmp_path):
+    import gguf
+
+    from vllm_gguf_plugin.reader import get_gguf_reader
+
+    path = tmp_path / "valid.gguf"
+    broken = tmp_path / "broken.gguf"
+    _write_index_fixture(path, gguf.GGUFEndian.LITTLE)
+    field = get_gguf_reader(path).get_field("tokenizer.ggml.tokens")
+    broken.write_bytes(path.read_bytes()[: field._value_offset + 12 + 9])
+    with pytest.raises(ValueError):
+        get_gguf_reader(broken)

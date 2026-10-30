@@ -230,6 +230,7 @@ def test_register_sets_engine_args_for_gguf_model(monkeypatch):
         return kwargs
 
     monkeypatch.setattr(arg_utils_module, "ModelConfig", fake_model_config)
+    monkeypatch.setattr(arg_utils_module, "get_model_path", lambda path, *a, **kw: path)
     engine_args = EngineArgs(model="/tmp/model.gguf", tokenizer="/tmp/tokenizer")
 
     engine_args.create_model_config()

@@ -73,6 +73,16 @@ vllm serve unsloth/Qwen3.5-4B-MTP-GGUF:Q4_K_M \
 For a GGUF without a `nextn` block, omit `--speculative-config`; the backbone
 loads normally without MTP.
 
+## Loading defaults
+
+The plugin reuses read-only GGUF indexes and resident file-cache pages.
+Supported single-rank Qwen4Exp backbone loads on ROCm use direct expert loading
+by default. No extra loader option is required.
+Unsupported models and parallel configurations use the normal expert loader.
+Set `--model-loader-extra-config '{"mmap_gpu":false}'` to disable direct copies.
+
+See [GGUF loading](docs/loading.md) for options, memory bounds, and test commands.
+
 ## Tested model coverage
 
 The plugin uses vLLM's model implementations and a generic GGUF weight

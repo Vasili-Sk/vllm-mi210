@@ -16,8 +16,9 @@ from vllm.logger import init_logger
 
 from ..gguf_files import GGUFModelFiles
 from ..gguf_utils import maybe_patch_hf_config_from_gguf
-from ..quantization.layout import GGUFHeadTilingLayout, GGUFLinearLayout
 from ..models.qwen4_exp import PLETableDescriptor
+from ..quantization.layout import GGUFHeadTilingLayout, GGUFLinearLayout
+from ..reader import get_gguf_reader
 from ..weight_utils import get_gguf_tensor_names, split_stacked_experts
 from .base import BaseGGUFWeightsAdapter, GGUFWeight
 
@@ -130,7 +131,7 @@ def find_qwen4_exp_ple_descriptor(
     readers: list[gguf.GGUFReader] = []
     try:
         for path in files:
-            reader = gguf.GGUFReader(str(path), "r")
+            reader = get_gguf_reader(path)
             readers.append(reader)
             for tensor in reader.tensors:
                 if tensor.name == _PLE_TENSOR:

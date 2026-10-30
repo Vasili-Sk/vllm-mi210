@@ -3,7 +3,6 @@
 from functools import wraps
 from pathlib import Path
 
-import gguf
 import vllm.engine.arg_utils as arg_utils_module
 import vllm.transformers_utils.config as config_module
 from vllm.config.load import LoadConfig
@@ -22,6 +21,7 @@ from .gguf_utils import check_gguf_file, is_gguf, is_remote_gguf, split_remote_g
 from .loader import GGUFModelLoader
 from .models.qwen4_exp import GGUFFilePLEEmbedding
 from .quantization import DiffusionGGUFConfig, GGUFConfig
+from .reader import get_gguf_reader
 from .settings import boolean_setting
 from .weights_adapter.diffusion.integration import _patch_diffusers_loader
 
@@ -38,7 +38,7 @@ def _is_gguf_reference(model: str | None) -> bool:
 def _is_qwen4_exp_gguf(model: str) -> bool:
     if not check_gguf_file(model):
         return False
-    reader = gguf.GGUFReader(model, "r")
+    reader = get_gguf_reader(model)
     field = reader.get_field("general.architecture")
     if field is None:
         return False

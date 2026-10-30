@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 from __future__ import annotations
 
+import gc
 import os
 from typing import TYPE_CHECKING, NamedTuple, cast
 
@@ -24,6 +25,7 @@ from .gguf_utils import (
     get_remote_gguf_repo_id,
     resolve_explicit_mm_proj,
 )
+from .load_options import GGUFLoadOptions
 from .quantization import GGUFConfig, recursive_replace_vocab_modules
 from .weight_utils import (
     download_gguf,
@@ -89,14 +91,8 @@ class GGUFModelLoader(BaseModelLoader):
 
     def __init__(self, load_config: LoadConfig):
         super().__init__(load_config)
-        extra_config = load_config.model_loader_extra_config or {}
-        unknown_options = set(extra_config) - {"mm_proj"}
-        if unknown_options:
-            raise ValueError(
-                "Unsupported GGUF model loader extra config options: "
-                f"{sorted(unknown_options)}"
-            )
-        self._mm_proj_reference = extra_config.get("mm_proj")
+        self._options = GGUFLoadOptions.parse(load_config.model_loader_extra_config)
+        self._mm_proj_reference = self._options.mm_proj
 
     def _prepare_weights(self, model_config: ModelConfig):
         model_name_or_path = model_config.model_weights or model_config.model
@@ -186,19 +182,30 @@ class GGUFModelLoader(BaseModelLoader):
         adapter: BaseGGUFWeightsAdapter,
         plan: GGUFLoadPlan,
         model_config: ModelConfig,
+        tensor_loader=None,
     ):
+        options = {} if tensor_loader is None else {"tensor_loader": tensor_loader}
         weights = gguf_quant_weights_iterator_multi(
             list(plan.files.all_files),
             plan.name_map,
+            **options,
         )
         return adapter.transform_weights(weights, model_config)
+
+    def _load_planned_weights(self, model, adapter, plan, model_config) -> None:
+        from .expert_loading import expert_loader
+
+        with expert_loader(model, adapter, self._options) as transfer:
+            model.load_weights(
+                self._iter_weights(adapter, plan, model_config, transfer)
+            )
 
     def download_model(self, model_config: ModelConfig) -> None:
         self._prepare_model_files(model_config)
 
     def load_weights(self, model: nn.Module, model_config: ModelConfig) -> None:
         adapter, plan = self._prepare_adapter(model_config)
-        model.load_weights(self._iter_weights(adapter, plan, model_config))
+        self._load_planned_weights(model, adapter, plan, model_config)
 
     def load_model(
         self, vllm_config: VllmConfig, model_config: ModelConfig, prefix: str = ""
@@ -226,8 +233,8 @@ class GGUFModelLoader(BaseModelLoader):
                     vllm_config.quant_config,
                     prefix=prefix,
                 )
-            model.load_weights(
-                self._iter_weights(adapter, plan, model_config),
-            )
+            # Replaced vocab layers can retain their dense weights in method cycles.
+            gc.collect()
+            self._load_planned_weights(model, adapter, plan, model_config)
             process_weights_after_loading(model, model_config, target_device)
         return model

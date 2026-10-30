@@ -4,7 +4,7 @@ import glob
 import itertools
 import os
 import re
-from collections.abc import Generator, Iterable
+from collections.abc import Callable, Generator, Iterable
 from pathlib import Path
 
 import gguf
@@ -13,6 +13,8 @@ import torch
 from huggingface_hub import hf_hub_download, snapshot_download
 from vllm.logger import init_logger
 from vllm.transformers_utils.repo_utils import list_filtered_repo_files
+
+from .reader import get_gguf_reader
 
 logger = init_logger(__name__)
 
@@ -153,7 +155,7 @@ def get_gguf_tensor_names(gguf_files: Iterable[str]) -> set[str]:
     return {
         tensor.name
         for gguf_file in gguf_files
-        for tensor in gguf.GGUFReader(gguf_file).tensors
+        for tensor in get_gguf_reader(gguf_file).tensors
     }
 
 
@@ -166,6 +168,8 @@ def gguf_quant_weights_iterator(
 def gguf_quant_weights_iterator_multi(
     gguf_files: list[str],
     gguf_to_hf_name_map: dict[str, str] | None = None,
+    *,
+    tensor_loader: Callable[[str, str, gguf.ReaderTensor], bool] | None = None,
 ) -> Generator[tuple[str, torch.Tensor], None, None]:
     """Yield ``(name, tensor)`` for all tensors in *gguf_files*.
 
@@ -177,7 +181,7 @@ def gguf_quant_weights_iterator_multi(
     _QUANT_TYPES = ("F32", "BF16", "F16")
 
     for gguf_file in gguf_files:
-        reader = gguf.GGUFReader(gguf_file)
+        reader = get_gguf_reader(gguf_file)
         for tensor in reader.tensors:
             if gguf_to_hf_name_map is not None:
                 if tensor.name not in gguf_to_hf_name_map:
@@ -194,6 +198,9 @@ def gguf_quant_weights_iterator_multi(
                     else name + ".weight_type"
                 )
                 yield marker_name, torch.tensor(weight_type)
+
+            if tensor_loader is not None and tensor_loader(gguf_file, name, tensor):
+                continue
 
             weight = tensor.data
             if weight_type.name == "BF16" and weight.dtype == np.uint8:
@@ -225,7 +232,7 @@ def get_gguf_unquantized_params(gguf_files: list[str]) -> list[str]:
         {
             tensor.name
             for gguf_file in gguf_files
-            for tensor in gguf.GGUFReader(gguf_file).tensors
+            for tensor in get_gguf_reader(gguf_file).tensors
             if tensor.tensor_type.name in _QUANT_TYPES
         }
     )
