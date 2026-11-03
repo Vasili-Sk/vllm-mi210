@@ -1,6 +1,6 @@
 # IQ3_S 2K/512 — `scripts/bench-iq3s-2k-512.sh`
 
-> Rule: label max 50 characters. No text. No logs. Only data.
+> Rule: label max 50 characters. No text. No logs. Only data. Append new rows at the bottom.
 
 | Label                                        | Commit       | Date       | Run  | Prefill tok/s | Decode tok/s |  TTFT s | Wall s |
 | -------------------------------------------- | ------------ | ---------- | ---- | ------------: | -----------: | ------: | -----: |
