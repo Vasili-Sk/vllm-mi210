@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import importlib.util
 import os
 import pathlib
 import sys
@@ -24,16 +25,22 @@ def _should_build_extension() -> bool:
     return not any(command in packaging_commands for command in sys.argv[1:])
 
 
-def _boolean_setting(name: str, default: bool = False) -> bool:
-    value = os.environ.get(name)
-    if value is None:
-        return default
-    normalized = value.strip().lower()
-    if normalized in {"1", "true", "yes", "on"}:
-        return True
-    if normalized in {"0", "false", "no", "off"}:
-        return False
-    raise RuntimeError(f"{name} must be a Boolean value, got {value!r}")
+def _load_iq4nl_build():
+    """Load the source-tree build helper without relying on backend sys.path."""
+    if module := sys.modules.get("iq4nl_build"):
+        return module
+    path = pathlib.Path(__file__).with_name("iq4nl_build.py")
+    spec = importlib.util.spec_from_file_location("iq4nl_build", path)
+    if spec is None or spec.loader is None:
+        raise RuntimeError(f"cannot load IQ4_NL build helper from {path}")
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
+    try:
+        spec.loader.exec_module(module)
+    except BaseException:
+        sys.modules.pop(spec.name, None)
+        raise
+    return module
 
 
 setup_kwargs: dict = {"version": _package_version()}
@@ -45,11 +52,6 @@ if _should_build_extension():
     BuildExtension = cpp_extension.BuildExtension
     CUDAExtension = cpp_extension.CUDAExtension
     is_rocm = getattr(torch.version, "hip", None) is not None
-    build_iq4nl = _boolean_setting("VLLM_GGUF_BUILD_IQ4NL_M1_BF16")
-    if build_iq4nl and not is_rocm:
-        raise RuntimeError(
-            "VLLM_GGUF_BUILD_IQ4NL_M1_BF16 requires a ROCm PyTorch build"
-        )
 
     nvcc_args = [
         "-O3",
@@ -63,10 +65,8 @@ if _should_build_extension():
 
     class GGUFBuildExtension(BuildExtension):
         def build_extensions(self):
-            if build_iq4nl:
-                from iq4nl_build import build_object
-
-                generated = build_object(
+            if is_rocm:
+                generated = iq4nl_build.build_object(
                     pathlib.Path(self.build_temp).resolve() / "iq4nl",
                     rocm_root=cpp_extension.ROCM_HOME,
                 )
@@ -76,11 +76,13 @@ if _should_build_extension():
             super().build_extensions()
 
     iq4nl_extensions = []
-    if build_iq4nl:
-        from iq4nl_build import resolve_rocm_root
+    if is_rocm:
+        iq4nl_build = _load_iq4nl_build()
 
         # CUDAExtension and the strict device build must use the same root.
-        cpp_extension.ROCM_HOME = str(resolve_rocm_root(cpp_extension.ROCM_HOME))
+        cpp_extension.ROCM_HOME = str(
+            iq4nl_build.resolve_rocm_root(cpp_extension.ROCM_HOME)
+        )
         print("IQ4_NL extension ROCm root:", cpp_extension.ROCM_HOME, flush=True)
         iq4nl_extensions.append(
             CUDAExtension(

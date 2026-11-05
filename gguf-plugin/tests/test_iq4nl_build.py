@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Check optional packaging and loader identity without a GPU or HIP runtime."""
+"""Check automatic ROCm packaging and loader identity without a GPU runtime."""
 
 import importlib.util
 import os
@@ -24,12 +24,8 @@ def clean_roots(monkeypatch):
         monkeypatch.delenv(name, raising=False)
 
 
-@pytest.mark.parametrize("runtime_flag", ["0", "1"])
-@pytest.mark.parametrize("setting", [None, "0", "false", "1", "true", "invalid"])
-def test_setup_optional_consumer(
-    monkeypatch, tmp_path, clean_roots, setting, runtime_flag
-):
-    """Generic ROCm builds must not invoke the strict optional builder."""
+def test_setup_rocm_builds_consumer_by_default(monkeypatch, tmp_path, clean_roots):
+    """Every ROCm build must compile and package the strict consumer."""
     import setuptools
     import torch
     from torch.utils import cpp_extension
@@ -59,54 +55,94 @@ def test_setup_optional_consumer(
         "build_object",
         lambda *a, **kw: calls.append(kw["rocm_root"]) or tmp_path,
     )
-    monkeypatch.delenv("VLLM_GGUF_BUILD_IQ4NL_M1_BF16", raising=False)
-    monkeypatch.setenv("VLLM_GGUF_IQ4NL_M1_BF16", runtime_flag)
-    if setting is not None:
-        monkeypatch.setenv("VLLM_GGUF_BUILD_IQ4NL_M1_BF16", setting)
-    if setting == "invalid":
-        with pytest.raises(RuntimeError, match="must be a Boolean"):
-            runpy.run_path(str(ROOT / "setup.py"))
-        assert not packaged
-        return
+    monkeypatch.setenv("VLLM_GGUF_BUILD_IQ4NL_M1_BF16", "0")
+    monkeypatch.setenv("VLLM_GGUF_IQ4NL_M1_BF16", "0")
     runpy.run_path(str(ROOT / "setup.py"))
-    enabled = setting in {"1", "true"}
-    assert [e.name for e in packaged["ext_modules"]] == ["vllm_gguf_plugin._C_gguf"] + (
-        ["vllm_gguf_plugin._C_iq4nl"] if enabled else []
-    )
+    assert [e.name for e in packaged["ext_modules"]] == [
+        "vllm_gguf_plugin._C_gguf",
+        "vllm_gguf_plugin._C_iq4nl",
+    ]
     builder = packaged["cmdclass"]["build_ext"]()
     builder.extensions = packaged["ext_modules"]
     builder.build_temp = str(tmp_path)
     builder.build_extensions()
-    assert calls == ([str(tmp_path)] if enabled else []) + ["generic"]
-    if enabled:
+    assert calls == [str(tmp_path), "generic"]
 
-        def fail(*args, **kwargs):
-            raise RuntimeError("body mismatch")
+    def fail(*args, **kwargs):
+        raise RuntimeError("body mismatch")
 
-        monkeypatch.setattr(build, "build_object", fail)
-        calls.clear()
-        with pytest.raises(RuntimeError, match="body mismatch"):
-            builder.build_extensions()
-        assert not calls
+    monkeypatch.setattr(build, "build_object", fail)
+    calls.clear()
+    with pytest.raises(RuntimeError, match="body mismatch"):
+        builder.build_extensions()
+    assert not calls
 
 
-def test_requested_consumer_rejects_non_rocm(monkeypatch):
+def test_setup_non_rocm_omits_gfx90a_consumer(monkeypatch):
+    import setuptools
     import torch
+    from torch.utils import cpp_extension
 
+    packaged = {}
     monkeypatch.chdir(ROOT)
     monkeypatch.setattr(sys, "argv", ["setup.py", "build_ext"])
     monkeypatch.setattr(torch.version, "hip", None)
-    monkeypatch.setenv("VLLM_GGUF_BUILD_IQ4NL_M1_BF16", "1")
-    with pytest.raises(RuntimeError, match="requires a ROCm PyTorch build"):
+    monkeypatch.setattr(setuptools, "setup", lambda **kw: packaged.update(kw))
+    monkeypatch.setattr(
+        cpp_extension,
+        "CUDAExtension",
+        lambda **kw: SimpleNamespace(include_dirs=[], **kw)
+        if "include_dirs" not in kw
+        else SimpleNamespace(**kw),
+    )
+    runpy.run_path(str(ROOT / "setup.py"))
+    assert [e.name for e in packaged["ext_modules"]] == ["vllm_gguf_plugin._C_gguf"]
+
+
+def test_setup_loads_helper_without_project_on_sys_path(
+    monkeypatch, tmp_path, clean_roots
+):
+    """PEP 517 can execute setup.py without its directory on sys.path."""
+    import setuptools
+    import torch
+    from torch.utils import cpp_extension
+
+    packaged = {}
+    monkeypatch.chdir(ROOT)
+    monkeypatch.setattr(sys, "argv", ["setup.py", "build_ext"])
+    monkeypatch.setattr(
+        sys, "path", [entry for entry in sys.path if entry not in {"", str(ROOT)}]
+    )
+    monkeypatch.setattr(torch.version, "hip", "7.2")
+    monkeypatch.setattr(cpp_extension, "ROCM_HOME", str(tmp_path))
+    monkeypatch.setattr(setuptools, "setup", lambda **kw: packaged.update(kw))
+    monkeypatch.setattr(
+        cpp_extension,
+        "CUDAExtension",
+        lambda **kw: SimpleNamespace(include_dirs=[], **kw)
+        if "include_dirs" not in kw
+        else SimpleNamespace(**kw),
+    )
+    sys.modules.pop("iq4nl_build", None)
+    try:
         runpy.run_path(str(ROOT / "setup.py"))
+        helper = sys.modules["iq4nl_build"]
+        assert Path(helper.__file__).resolve() == (ROOT / "iq4nl_build.py").resolve()
+        assert [e.name for e in packaged["ext_modules"]] == [
+            "vllm_gguf_plugin._C_gguf",
+            "vllm_gguf_plugin._C_iq4nl",
+        ]
+    finally:
+        sys.modules.pop("iq4nl_build", None)
 
 
 def test_setup_rejects_conflict_before_extension_creation(monkeypatch, tmp_path):
+    import torch
     from torch.utils import cpp_extension
 
     monkeypatch.chdir(ROOT)
     monkeypatch.setattr(sys, "argv", ["setup.py", "build_ext"])
-    monkeypatch.setenv("VLLM_GGUF_BUILD_IQ4NL_M1_BF16", "1")
+    monkeypatch.setattr(torch.version, "hip", "7.2")
     monkeypatch.setenv("ROCM_HOME", str(tmp_path))
     monkeypatch.setattr(cpp_extension, "ROCM_HOME", str(tmp_path / "other"))
     monkeypatch.setattr(

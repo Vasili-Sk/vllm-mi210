@@ -83,34 +83,27 @@ Set `--model-loader-extra-config '{"mmap_gpu":false}'` to disable direct copies.
 
 See [GGUF loading](docs/loading.md) for options, memory bounds, and test commands.
 
-## Experimental gfx90a IQ4_NL routed W2
+## gfx90a IQ4_NL routed W2
 
-The optional consumer is not part of a normal ROCm build. Build it explicitly
-with the same ROCm root that PyTorch uses:
+Every ROCm build compiles and packages the IQ4_NL consumer. No build flag is
+required. CUDA builds omit this gfx90a-only extension.
 
 ```bash
 ROCM_HOME=/opt/rocm-7.2.1 \
-VLLM_GGUF_BUILD_IQ4NL_M1_BF16=1 \
 uv pip install -e . --no-build-isolation
 ```
-
-A normal ROCm build omits this optional extension and keeps the existing GGUF
-backend. Set `VLLM_GGUF_BUILD_IQ4NL_M1_BF16=0` to request that build explicitly.
-The build flag accepts `1/true/yes/on` and `0/false/no/off`. Invalid values stop
-the build. This build flag does not change the runtime flag.
 
 The consumer build uses the resolved PyTorch `ROCM_HOME` for both extensions and
 the strict device compiler. `ROCM_HOME` and `ROCM_PATH`, when set, must resolve
 to the same directory. The build reports that directory. A missing root, missing
-tool, body mismatch, or loader ABI mismatch stops the requested build. The build
-does not replace a failed consumer with an unchecked object.
+tool, body mismatch, or loader ABI mismatch stops the ROCm build. The build does
+not replace a failed consumer with an unchecked object.
 
-`VLLM_GGUF_IQ4NL_M1_BF16=1` opts into the installed BF16 consumer for logical
-one-token/top-k-10 routed W2 only. The runtime default is **0**
-(reference/rollback). The native backend switch must also remain enabled.
-Unsupported inputs and an unavailable optional implementation keep the existing
-dispatch. Invalid Boolean values fail at import. Shared experts, PLE, other
-quants and other logical M values are not selected.
+The installed consumer runs automatically for eligible logical
+one-token/top-k-10 routed W2 operations. No runtime flag is required. The native
+backend must remain available. Unsupported inputs or an unavailable platform
+extension keep the existing dispatch. Shared experts, PLE, other quants, and
+other logical M values are not selected.
 
 The consumer reads unchanged interleaved GGUF bytes: 18 bytes per 32 weights,
 360 bytes per K=640 row, stored byte factor 1.000000. It accepts contiguous

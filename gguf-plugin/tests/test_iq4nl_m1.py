@@ -36,7 +36,6 @@ class TensorMetadata:
 
 @pytest.fixture
 def inputs(monkeypatch):
-    monkeypatch.setattr(iq4nl, "_ENABLED", True)
     monkeypatch.setattr(iq4nl, "_AVAILABLE", True)
     monkeypatch.setattr(iq4nl, "is_gfx90a_tensor", lambda _: True)
     x = TensorMetadata((10, 640), torch.bfloat16, (640, 1), 0x30000000)
@@ -79,11 +78,9 @@ def test_unsupported_metadata_rejects(inputs, index, attribute, value):
     assert not iq4nl.eligible(*inputs, 20, 1, 10)
 
 
-@pytest.mark.parametrize("reason", ["off", "absent", "architecture", "backend-off"])
-def test_unavailable_or_off_keeps_old_dispatch(monkeypatch, inputs, reason):
-    if reason == "off":
-        monkeypatch.setattr(iq4nl, "_ENABLED", False)
-    elif reason == "absent":
+@pytest.mark.parametrize("reason", ["absent", "architecture", "backend-off"])
+def test_unavailable_keeps_old_dispatch(monkeypatch, inputs, reason):
+    if reason == "absent":
         monkeypatch.setattr(iq4nl, "_AVAILABLE", False)
     elif reason == "architecture":
         monkeypatch.setattr(iq4nl, "is_gfx90a_tensor", lambda _: False)
@@ -95,46 +92,16 @@ def test_unavailable_or_off_keeps_old_dispatch(monkeypatch, inputs, reason):
     assert calls == [(*inputs, 1, 20, 2560, 10)]
 
 
-@pytest.mark.parametrize(
-    "value,expected",
-    [
-        (None, False),
-        ("0", False),
-        ("false", False),
-        ("1", True),
-        ("true", True),
-        ("invalid", None),
-    ],
-)
-def test_flag_is_validated_once_before_capture(value, expected):
-    env = os.environ.copy()
-    env.pop("VLLM_GGUF_IQ4NL_M1_BF16", None)
-    if value is not None:
-        env["VLLM_GGUF_IQ4NL_M1_BF16"] = value
-    code = (
-        "from vllm_gguf_plugin import iq4nl; import os; "
-        "print('enabled',iq4nl._ENABLED); "
-        "os.environ['VLLM_GGUF_IQ4NL_M1_BF16']='invalid'; "
-        "print('cached',iq4nl._ENABLED)"
-    )
-    result = subprocess.run(
-        [sys.executable, "-c", code],
-        env=env,
-        capture_output=True,
-        text=True,
-        timeout=60,
-    )
-    if expected is None:
-        assert result.returncode != 0
-        assert "VLLM_GGUF_IQ4NL_M1_BF16 must be" in result.stderr
-    else:
-        assert result.returncode == 0, result.stderr
-        assert f"enabled {expected}" in result.stdout
-        assert f"cached {expected}" in result.stdout
+@pytest.mark.parametrize("legacy_value", ["0", "1", "invalid"])
+def test_legacy_runtime_flag_does_not_control_dispatch(
+    monkeypatch, inputs, legacy_value
+):
+    monkeypatch.setenv("VLLM_GGUF_IQ4NL_M1_BF16", legacy_value)
+    assert iq4nl.eligible(*inputs, 20, 1, 10)
 
 
-def test_enabled_missing_extension_keeps_reference_import():
-    """An optional implementation must not make feature-on imports fatal."""
+def test_missing_extension_keeps_reference_import():
+    """A missing platform extension must keep reference dispatch available."""
     code = """
 import importlib.abc
 import sys
@@ -144,12 +111,12 @@ class MissingExtension(importlib.abc.MetaPathFinder):
             raise ImportError('test: optional extension unavailable')
 sys.meta_path.insert(0, MissingExtension())
 from vllm_gguf_plugin import iq4nl
-assert iq4nl._ENABLED and not iq4nl._AVAILABLE
+assert not iq4nl._AVAILABLE
 print('reference import preserved')
 """
     result = subprocess.run(
         [sys.executable, "-c", code],
-        env={**os.environ, "VLLM_GGUF_IQ4NL_M1_BF16": "1"},
+        env={**os.environ, "VLLM_GGUF_IQ4NL_M1_BF16": "0"},
         capture_output=True,
         text=True,
         timeout=60,
@@ -281,7 +248,7 @@ print('fake/meta/Dynamo passed; HIP uninitialized')
 """
     result = subprocess.run(
         [sys.executable, "-c", code],
-        env={**os.environ, "VLLM_GGUF_IQ4NL_M1_BF16": "1"},
+        env=os.environ.copy(),
         capture_output=True,
         text=True,
         timeout=90,

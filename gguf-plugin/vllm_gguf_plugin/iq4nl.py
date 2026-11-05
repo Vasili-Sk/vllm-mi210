@@ -7,23 +7,21 @@ import torch
 from .settings import boolean_setting
 from .triton.platform import is_gfx90a_tensor
 
-_ENABLED = boolean_setting("VLLM_GGUF_IQ4NL_M1_BF16", False)
 _AVAILABLE = False
-if _ENABLED:
-    try:
-        from . import _C_iq4nl  # noqa: F401
-    except ImportError:
-        import logging
+try:
+    from . import _C_iq4nl  # noqa: F401
+except ImportError:
+    import logging
 
-        logging.getLogger(__name__).warning(
-            "IQ4_NL M1 BF16 implementation unavailable; using reference dispatch"
-        )
-    else:
-        _AVAILABLE = True
+    logging.getLogger(__name__).warning(
+        "IQ4_NL M1 BF16 implementation unavailable; using reference dispatch"
+    )
+else:
+    _AVAILABLE = True
 
-        @torch.library.register_fake("_C_gguf_iq4nl::w2")
-        def _w2_fake(x: torch.Tensor, w: torch.Tensor, ids: torch.Tensor):
-            return torch.empty((10, 2560), dtype=torch.bfloat16, device=x.device)
+    @torch.library.register_fake("_C_gguf_iq4nl::w2")
+    def _w2_fake(x: torch.Tensor, w: torch.Tensor, ids: torch.Tensor):
+        return torch.empty((10, 2560), dtype=torch.bfloat16, device=x.device)
 
 
 def prepare(w: torch.Tensor, quant_type: int) -> None:
@@ -31,8 +29,7 @@ def prepare(w: torch.Tensor, quant_type: int) -> None:
     from . import ops
 
     if (
-        _ENABLED
-        and _AVAILABLE
+        _AVAILABLE
         and ops._CUDA_ENABLED
         and quant_type == 20
         and tuple(w.shape) == (512, 2560, 360)
@@ -43,11 +40,7 @@ def prepare(w: torch.Tensor, quant_type: int) -> None:
 
 def eligible(x, w, ids, quant_type, logical_tokens, logical_top_k) -> bool:
     if not (
-        _ENABLED
-        and _AVAILABLE
-        and quant_type == 20
-        and logical_tokens == 1
-        and logical_top_k == 10
+        _AVAILABLE and quant_type == 20 and logical_tokens == 1 and logical_top_k == 10
     ):
         return False
     if not is_gfx90a_tensor(x) or w.device != x.device or ids.device != x.device:
