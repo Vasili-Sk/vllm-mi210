@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Build the independently accepted gfx90a object, isolated from extension flags."""
 
 import hashlib
@@ -10,95 +11,487 @@ from pathlib import Path
 SOURCE_SHA = "ea94378c41a297f3bf298622a2d27a2df657b633fe76650dfa7d23b39ae0f97c"
 TEXT_SHA = "d4d809f62817108de7978cac77a92c2afbe5555680707b166895d530129b6032"
 SYMBOL_SHA = "138b33a079e4dfca09f1e02eff035b68290cf8cbf808b6b9b6f7cf6cd46b303c"
+FUNCTION_NAME = b"c195_iq4nl_m1_w2"
+DESCRIPTOR_NAME = b"c195_iq4nl_m1_w2.kd"
+EXPECTED_IDENT = b"\x7fELF\x02\x01\x01\x40\x04\x00\x00\x00\x00\x00\x00\x00"
+EXPECTED_PROGRAM_HEADERS = (
+    (6, 4, 64, 64, 64, 504, 504, 8),
+    (1, 4, 0, 0, 0, 1728, 1728, 4096),
+    (1, 5, 1792, 5888, 5888, 18880, 18880, 4096),
+    (1, 6, 20672, 28864, 28864, 112, 3904, 4096),
+    (1, 6, 20784, 33072, 33072, 0, 1, 4096),
+    (2, 6, 20672, 28864, 28864, 112, 112, 8),
+    (1685382482, 4, 20672, 28864, 28864, 112, 3904, 1),
+    (1685382481, 6, 0, 0, 0, 0, 0, 0),
+    (4, 4, 568, 568, 568, 832, 832, 4),
+)
+EXPECTED_SECTIONS = {
+    b".note": (7, 2, 568, 568, 832, 4, 0),
+    b".dynsym": (11, 2, 1400, 1400, 96, 8, 24),
+    b".gnu.hash": (0x6FFFFFF6, 2, 1496, 1496, 40, 8, 0),
+    b".hash": (5, 2, 1536, 1536, 40, 4, 4),
+    b".dynstr": (3, 2, 1576, 1576, 66, 1, 0),
+    b".rodata": (1, 2, 1664, 1664, 64, 64, 0),
+    b".text": (1, 6, 5888, 1792, 18880, 256, 0),
+    b".dynamic": (6, 3, 28864, 20672, 112, 8, 16),
+    b".relro_padding": (8, 3, 28976, 20784, 3792, 1, 0),
+    b".bss": (8, 3, 33072, 20784, 1, 1, 0),
+}
+REQUIRED_SECTION_HASHES = {
+    b".note": "e84d397b5ccfaf7727b10eb06bb85a8b5a899ad8124956c63ce8e72a8c998a29",
+    b".rodata": "699b75e6c24e0b6a59565c25d83799dab8f916b563752359322a9af19baa8767",
+    b".dynsym": "63d666d7e01afbe62955c755361ed19deaae58b8fc8f9ece06fb804dd83b32a7",
+}
+
+
+def _bounded_slice(data: bytes, start: int, length: int, label: str) -> bytes:
+    if start < 0 or length < 0 or start > len(data) or length > len(data) - start:
+        raise RuntimeError(f"IQ4_NL invalid {label} extent")
+    return data[start : start + length]
+
+
+def _section_contents(data: bytes, section, label: str) -> bytes:
+    return _bounded_slice(data, section[4], section[5], label)
+
+
+def _section_name(names: bytes, section) -> bytes:
+    start = section[0]
+    if start >= len(names):
+        raise RuntimeError("IQ4_NL invalid ELF section name")
+    end = names.find(b"\0", start)
+    if end < 0:
+        raise RuntimeError("IQ4_NL unterminated ELF section name")
+    return names[start:end]
+
+
+def _parse_elf(data: bytes):
+    if len(data) < 64:
+        raise RuntimeError("IQ4_NL requires an ELF64 little-endian code object")
+    header = struct.unpack_from("<16sHHIQQQIHHHHHH", data)
+    if header[0] != EXPECTED_IDENT:
+        raise RuntimeError(
+            "IQ4_NL requires AMD heterogeneous system architecture ELF64 "
+            "little-endian ABI version 4"
+        )
+    if (header[1], header[2], header[3], header[4], header[7], header[8]) != (
+        3,
+        224,
+        1,
+        0,
+        0x53F,
+        64,
+    ):
+        raise RuntimeError(
+            "IQ4_NL invalid AMD heterogeneous system architecture ELF identity"
+        )
+
+    program_offset, program_size, program_count = header[5], header[9], header[10]
+    if (
+        program_size != 56
+        or program_count != len(EXPECTED_PROGRAM_HEADERS)
+        or program_offset > len(data)
+        or program_count > (len(data) - program_offset) // program_size
+    ):
+        raise RuntimeError("IQ4_NL invalid AMDGPU ELF program table")
+    programs = tuple(
+        struct.unpack_from("<IIQQQQQQ", data, program_offset + i * program_size)
+        for i in range(program_count)
+    )
+    if programs != EXPECTED_PROGRAM_HEADERS:
+        raise RuntimeError(
+            "IQ4_NL loader mapping changed: FULL quant verification required"
+        )
+    for index, program in enumerate(programs):
+        _, _, file_offset, _, _, file_size, memory_size, alignment = program
+        _bounded_slice(data, file_offset, file_size, f"program header {index}")
+        if memory_size < file_size or (alignment and alignment & (alignment - 1)):
+            raise RuntimeError("IQ4_NL invalid AMDGPU ELF program mapping")
+
+    section_offset, section_size, section_count, names_index = (
+        header[6],
+        header[11],
+        header[12],
+        header[13],
+    )
+    if (
+        section_size != 64
+        or not section_count
+        or names_index >= section_count
+        or section_offset > len(data)
+        or section_count > (len(data) - section_offset) // section_size
+    ):
+        raise RuntimeError("IQ4_NL invalid AMDGPU ELF section table")
+    sections = tuple(
+        struct.unpack_from("<IIQQQQIIQQ", data, section_offset + i * section_size)
+        for i in range(section_count)
+    )
+    names = _section_contents(data, sections[names_index], "section-name table")
+    named = {}
+    for index, section in enumerate(sections):
+        if section[1] != 8:
+            _section_contents(data, section, "section")
+        name = _section_name(names, section)
+        if name in named:
+            raise RuntimeError("IQ4_NL duplicate ELF section name")
+        named[name] = (index, section)
+    return header, programs, sections, named
+
+
+def _symbol_records(data: bytes, sections, named, table_name: bytes):
+    if table_name not in named:
+        raise RuntimeError(f"IQ4_NL missing {table_name.decode()} section")
+    _, table_section = named[table_name]
+    expected_type = 11 if table_name == b".dynsym" else 2
+    if (
+        table_section[1] != expected_type
+        or table_section[6] >= len(sections)
+        or table_section[9] != 24
+    ):
+        raise RuntimeError("IQ4_NL invalid ELF symbol table")
+    strings = _section_contents(
+        data, sections[table_section[6]], f"{table_name.decode()} string table"
+    )
+    table = _section_contents(data, table_section, table_name.decode())
+    if len(table) % 24:
+        raise RuntimeError("IQ4_NL truncated ELF symbol table")
+    records = {}
+    for at in range(0, len(table), 24):
+        name_offset, info, other, index, value, size = struct.unpack_from(
+            "<IBBHQQ", table, at
+        )
+        if name_offset >= len(strings):
+            raise RuntimeError("IQ4_NL invalid ELF symbol name")
+        end = strings.find(b"\0", name_offset)
+        if end < 0:
+            raise RuntimeError("IQ4_NL unterminated ELF symbol name")
+        name = strings[name_offset:end]
+        if name in records:
+            raise RuntimeError("IQ4_NL duplicate ELF symbol")
+        records[name] = (info, other, index, value, size)
+    return records
+
+
+def _mapped_file_offset(programs, value: int, size: int, flags: int) -> int:
+    for program in programs:
+        kind, permissions, file_offset, virtual, _, file_size, memory_size, _ = program
+        if kind != 1 or permissions & flags != flags:
+            continue
+        if (
+            value < virtual
+            or size > memory_size
+            or value - virtual > memory_size - size
+        ):
+            continue
+        relative = value - virtual
+        if relative > file_size or size > file_size - relative:
+            continue
+        return file_offset + relative
+    raise RuntimeError("IQ4_NL symbol is not in the required load mapping")
+
+
+def _verify_loader_identity(data: bytes):
+    """Validate every loader-facing field that selects the accepted entry."""
+    header, programs, sections, named = _parse_elf(data)
+    if header[5] != 64:
+        raise RuntimeError("IQ4_NL program table moved")
+    bookkeeping = {
+        b"",
+        b".AMDGPU.csdata",
+        b".AMDGPU.gpr_maximums",
+        b".comment",
+        b".symtab",
+        b".shstrtab",
+        b".strtab",
+    }
+    if set(named) != set(EXPECTED_SECTIONS) | bookkeeping:
+        raise RuntimeError("IQ4_NL section set changed")
+    allocated = {name for name, (_, section) in named.items() if section[2] & 2}
+    if allocated != set(EXPECTED_SECTIONS):
+        raise RuntimeError("IQ4_NL allocated section set changed")
+    if sections[0] != (0,) * 10 or header[13] != named[b".shstrtab"][0]:
+        raise RuntimeError("IQ4_NL invalid bookkeeping section table")
+    for name in bookkeeping - {b""}:
+        section = named[name][1]
+        expected_type = (
+            2
+            if name == b".symtab"
+            else (3 if name in {b".strtab", b".shstrtab"} else 1)
+        )
+        expected_flags = 48 if name == b".comment" else 0
+        if (
+            section[1] != expected_type
+            or section[2] != expected_flags
+            or section[3] != 0
+            or section[4] < 20784
+        ):
+            raise RuntimeError("IQ4_NL nonexecuted bookkeeping changed")
+        if name in {b".AMDGPU.csdata", b".AMDGPU.gpr_maximums"} and section[5]:
+            raise RuntimeError("IQ4_NL unexpected resource bookkeeping")
+    if named[b".symtab"][1][6] != named[b".strtab"][0]:
+        raise RuntimeError("IQ4_NL invalid static string-table link")
+    for name, expected in EXPECTED_SECTIONS.items():
+        if name not in named:
+            raise RuntimeError(f"IQ4_NL missing {name.decode()} section")
+        _, section = named[name]
+        actual = (
+            section[1],
+            section[2],
+            section[3],
+            section[4],
+            section[5],
+            section[8],
+            section[9],
+        )
+        # LLVM prints the path-derived 64-bit CUID without leading zeros.
+        if name == b".dynstr" and 51 <= section[5] <= 66:
+            actual = (*actual[:4], 66, *actual[5:])
+        if actual != expected:
+            raise RuntimeError(
+                f"IQ4_NL {name.decode()} loader mapping changed: "
+                "FULL quant verification required"
+            )
+
+    for name, link_name, info in (
+        (b".dynsym", b".dynstr", 1),
+        (b".gnu.hash", b".dynsym", 0),
+        (b".hash", b".dynsym", 0),
+        (b".dynamic", b".dynstr", 0),
+    ):
+        section = named[name][1]
+        if (section[6], section[7]) != (named[link_name][0], info):
+            raise RuntimeError("IQ4_NL loader section links changed")
+    _verify_lookup_tables(data, named)
+    dynamic = _symbol_records(data, sections, named, b".dynsym")
+    function = dynamic.get(FUNCTION_NAME)
+    descriptor = dynamic.get(DESCRIPTOR_NAME)
+    text_index, text = named[b".text"]
+    rodata_index, rodata = named[b".rodata"]
+    if function != (0x12, 3, text_index, 0x1700, 17848):
+        raise RuntimeError("IQ4_NL dynamic function entry changed")
+    if descriptor != (0x11, 3, rodata_index, 0x680, 64):
+        raise RuntimeError("IQ4_NL dynamic kernel descriptor changed")
+
+    function_offset = _mapped_file_offset(programs, function[3], function[4], 5)
+    descriptor_offset = _mapped_file_offset(programs, descriptor[3], descriptor[4], 4)
+    if (
+        function_offset != text[4]
+        or descriptor_offset != rodata[4]
+        or function[3] != text[3]
+        or descriptor[3] != rodata[3]
+    ):
+        raise RuntimeError("IQ4_NL runtime entry does not map to the accepted payload")
+    # The signed descriptor entry offset is relative to the descriptor address.
+    entry = struct.unpack_from("<q", data, descriptor_offset + 16)[0]
+    if descriptor[3] + entry != function[3]:
+        raise RuntimeError("IQ4_NL descriptor does not select the accepted function")
+    return sections, named
+
+
+def _verify_lookup_tables(data: bytes, named) -> None:
+    """Permit only the path-derived HIP CUID in runtime lookup bookkeeping."""
+    strings = _section_contents(data, named[b".dynstr"][1], ".dynstr")
+    prefix = b"\0" + FUNCTION_NAME + b"\0" + DESCRIPTOR_NAME + b"\0"
+    cuid = strings[len(prefix) : -1]
+    cuid_prefix = b"__hip_cuid_"
+    digits = cuid[len(cuid_prefix) :]
+    if (
+        not strings.startswith(prefix)
+        or not strings.endswith(b"\0")
+        or not cuid.startswith(cuid_prefix)
+        or not 1 <= len(digits) <= 16
+        or any(byte not in b"0123456789abcdef" for byte in digits)
+    ):
+        raise RuntimeError("IQ4_NL dynamic string table changed")
+    dynamic = struct.pack(
+        "<14Q",
+        6,
+        1400,
+        11,
+        24,
+        5,
+        1576,
+        10,
+        len(strings),
+        0x6FFFFEF5,
+        1496,
+        4,
+        1536,
+        0,
+        0,
+    )
+    if _section_contents(data, named[b".dynamic"][1], ".dynamic") != dynamic:
+        raise RuntimeError("IQ4_NL dynamic loader entries changed")
+    names = (FUNCTION_NAME, DESCRIPTOR_NAME, cuid)
+    hashes = []
+    for name in names:
+        value = 5381
+        for byte in name:
+            value = (value * 33 + byte) & 0xFFFFFFFF
+        hashes.append(value)
+    bloom = 0
+    for value in hashes:
+        bloom |= (1 << (value % 64)) | (1 << ((value >> 26) % 64))
+    gnu = struct.pack(
+        "<IIIIQIIII",
+        1,
+        1,
+        1,
+        26,
+        bloom,
+        1,
+        hashes[0] & ~1,
+        hashes[1] & ~1,
+        hashes[2] | 1,
+    )
+    buckets, chains = [0] * 4, [0] * 4
+    for index, name in enumerate(names, 1):
+        value = 0
+        for byte in name:
+            value = (value << 4) + byte
+            high = value & 0xF0000000
+            value = (value ^ (high >> 24)) & ~high
+        bucket = value % 4
+        chains[index] = buckets[bucket]
+        buckets[bucket] = index
+    sysv = struct.pack("<10I", 4, 4, *buckets, *chains)
+    for name, expected in ((b".gnu.hash", gnu), (b".hash", sysv)):
+        if _section_contents(data, named[name][1], name.decode()) != expected:
+            raise RuntimeError("IQ4_NL dynamic lookup table changed")
 
 
 def verify_object(data: bytes) -> None:
-    """Reject codegen drift rather than transfer verification by source similarity."""
-    if len(data) < 64 or data[:6] != b"\x7fELF\x02\x01":
-        raise RuntimeError("IQ4_NL requires an ELF64 little-endian code object")
-    header = struct.unpack_from("<16sHHIQQQIHHHHHH", data)
-    offset, entry_size, count, names_index = (
-        header[6], header[11], header[12], header[13]
-    )
-    if (header[2] != 224 or entry_size != 64 or not count or
-            names_index >= count or offset > len(data) or
-            count > (len(data) - offset) // entry_size):
-        raise RuntimeError("IQ4_NL invalid AMDGPU ELF section table")
-    sections = [struct.unpack_from("<IIQQQQIIQQ", data, offset + i * entry_size)
-                for i in range(count)]
-
-    def contents(section):
-        start, length = section[4:6]
-        if start + length > len(data):
-            raise RuntimeError("IQ4_NL invalid ELF section extent")
-        return data[start:start + length]
-
-    names = contents(sections[names_index])
-    found_text = found_symbol = False
-    required_sections = {
-        b".note": "e84d397b5ccfaf7727b10eb06bb85a8b5a899ad8124956c63ce8e72a8c998a29",
-        b".rodata": "699b75e6c24e0b6a59565c25d83799dab8f916b563752359322a9af19baa8767",
-    }
+    """Reject codegen or loader drift instead of transferring verification."""
+    sections, named = _verify_loader_identity(data)
     matched_sections = set()
-    for section in sections:
-        if section[0] >= len(names):
-            raise RuntimeError("IQ4_NL invalid ELF section name")
-        name = names[section[0]:].split(b"\0", 1)[0]
-        if name in required_sections and (
-            hashlib.sha256(contents(section)).hexdigest() == required_sections[name]
-        ):
+    for name, expected_hash in REQUIRED_SECTION_HASHES.items():
+        _, section = named[name]
+        digest = hashlib.sha256(
+            _section_contents(data, section, name.decode())
+        ).hexdigest()
+        if digest == expected_hash:
             matched_sections.add(name)
-        if name == b".text":
-            found_text = hashlib.sha256(contents(section)).hexdigest() == TEXT_SHA
-        if section[1] == 2:
-            if section[6] >= count or section[9] != 24:
-                raise RuntimeError("IQ4_NL invalid ELF symbol table")
-            strings = contents(sections[section[6]])
-            table = contents(section)
-            if len(table) % 24:
-                raise RuntimeError("IQ4_NL truncated ELF symbol table")
-            for at in range(0, len(table), 24):
-                n, _, _, index, value, size = struct.unpack_from("<IBBHQQ", table, at)
-                if n >= len(strings):
-                    raise RuntimeError("IQ4_NL invalid ELF symbol name")
-                if strings[n:].split(b"\0", 1)[0] == b"c195_iq4nl_m1_w2":
-                    if index >= count:
-                        raise RuntimeError("IQ4_NL invalid ELF symbol section")
-                    target = sections[index]
-                    start = value - target[3]
-                    payload = contents(target)
-                    if start < 0 or start > len(payload) or size > len(payload) - start:
-                        raise RuntimeError("IQ4_NL invalid ELF symbol extent")
-                    body = payload[start:start + size]
-                    found_symbol = (size == 17848 and
-                                    hashlib.sha256(body).hexdigest() == SYMBOL_SHA)
-    if not found_text or not found_symbol or matched_sections != set(required_sections):
+
+    _, text = named[b".text"]
+    found_text = (
+        hashlib.sha256(_section_contents(data, text, ".text")).hexdigest() == TEXT_SHA
+    )
+
+    static = _symbol_records(data, sections, named, b".symtab")
+    if static.get(DESCRIPTOR_NAME) != (0x11, 3, named[b".rodata"][0], 0x680, 64):
+        raise RuntimeError("IQ4_NL static kernel descriptor changed")
+    function = static.get(FUNCTION_NAME)
+    found_symbol = False
+    if function is not None:
+        info, other, index, value, size = function
+        if index >= len(sections):
+            raise RuntimeError("IQ4_NL invalid ELF symbol section")
+        target = sections[index]
+        payload = _section_contents(data, target, "function section")
+        start = value - target[3]
+        if start < 0 or start > len(payload) or size > len(payload) - start:
+            raise RuntimeError("IQ4_NL invalid ELF symbol extent")
+        body = payload[start : start + size]
+        found_symbol = (
+            info == 0x12
+            and other == 3
+            and index == named[b".text"][0]
+            and value == 0x1700
+            and size == 17848
+            and hashlib.sha256(body).hexdigest() == SYMBOL_SHA
+        )
+    if (
+        not found_text
+        or not found_symbol
+        or matched_sections != set(REQUIRED_SECTION_HASHES)
+    ):
         raise RuntimeError(
             "IQ4_NL executed body changed: FULL quant verification required"
         )
 
 
-def build_object(directory: Path) -> Path:
+def resolve_rocm_root(torch_rocm_home=None) -> Path:
+    """Use one ROCm root for both the PyTorch extension and strict device build."""
+    candidates = []
+    if torch_rocm_home:
+        candidates.append(("PyTorch ROCM_HOME", Path(torch_rocm_home)))
+    for name in ("ROCM_HOME", "ROCM_PATH"):
+        value = os.environ.get(name)
+        if value:
+            candidates.append((name, Path(value)))
+    if not candidates:
+        candidates.append(("default", Path("/opt/rocm")))
+
+    resolved = [
+        (name, path.expanduser().resolve(strict=False)) for name, path in candidates
+    ]
+    roots = {path for _, path in resolved}
+    if len(roots) != 1:
+        detail = ", ".join(f"{name}={path}" for name, path in resolved)
+        raise RuntimeError(f"IQ4_NL conflicting ROCm roots: {detail}")
+    root = resolved[0][1]
+    if not root.is_dir():
+        raise RuntimeError(f"IQ4_NL ROCm root does not exist: {root}")
+    return root
+
+
+def build_object(directory: Path, rocm_root=None) -> Path:
     directory.mkdir(parents=True, exist_ok=True)
     source = Path(__file__).parent / "vllm_gguf_plugin/csrc/gguf/iq4_nl_m1.cu"
     if hashlib.sha256(source.read_bytes()).hexdigest() != SOURCE_SHA:
         raise RuntimeError(
             "IQ4_NL accepted source changed: FULL quant verification required"
         )
-    rocm = Path(os.environ.get("ROCM_PATH", "/opt/rocm"))
-    assembly, obj, code = [directory / f"iq4_nl_m1.{s}" for s in ("s", "o", "hsaco")]
+    rocm = resolve_rocm_root(rocm_root)
+    tools = (rocm / "bin/hipcc", rocm / "llvm/bin/clang", rocm / "llvm/bin/ld.lld")
+    missing = [
+        str(tool)
+        for tool in tools
+        if not tool.is_file() or not os.access(tool, os.X_OK)
+    ]
+    if missing:
+        raise RuntimeError(
+            f"IQ4_NL ROCm root {rocm} lacks required tools: {', '.join(missing)}"
+        )
+    print("IQ4_NL strict build ROCm root:", rocm, flush=True)
+
+    assembly, obj, code = [
+        directory / f"iq4_nl_m1.{suffix}" for suffix in ("s", "o", "hsaco")
+    ]
     commands = [
-        [str(rocm / "bin/hipcc"), "-O3", "-ffp-contract=off", "-std=c++17",
-         "--offload-arch=gfx90a", "--cuda-device-only", "-S", str(source),
-         "-o", str(assembly)],
-        [str(rocm / "llvm/bin/clang"), "-target", "amdgcn-amd-amdhsa",
-         "-mcpu=gfx90a", "-c", str(assembly), "-o", str(obj)],
-        [str(rocm / "llvm/bin/ld.lld"), "-shared", str(obj), "-o", str(code)],
+        [
+            str(tools[0]),
+            "-O3",
+            "-ffp-contract=off",
+            "-std=c++17",
+            "--offload-arch=gfx90a",
+            "--cuda-device-only",
+            "-S",
+            str(source),
+            "-o",
+            str(assembly),
+        ],
+        [
+            str(tools[1]),
+            "-target",
+            "amdgcn-amd-amdhsa",
+            "-mcpu=gfx90a",
+            "-c",
+            str(assembly),
+            "-o",
+            str(obj),
+        ],
+        [str(tools[2]), "-shared", str(obj), "-o", str(code)],
     ]
     # Ambient HIP/C++ flags must not reinterpret the accepted device arithmetic.
     env = os.environ.copy()
-    for key in ("HIPCC_COMPILE_FLAGS_APPEND", "HIPCC_LINK_FLAGS_APPEND",
-                "CFLAGS", "CXXFLAGS", "CPPFLAGS", "LDFLAGS"):
+    for key in (
+        "HIPCC_COMPILE_FLAGS_APPEND",
+        "HIPCC_LINK_FLAGS_APPEND",
+        "CFLAGS",
+        "CXXFLAGS",
+        "CPPFLAGS",
+        "LDFLAGS",
+    ):
         env.pop(key, None)
     for command in commands:
         print("IQ4_NL strict build:", " ".join(command), flush=True)
@@ -107,7 +500,9 @@ def build_object(directory: Path) -> Path:
     verify_object(data)
     (directory / "iq4nl_object.h").write_text(
         "// Generated from the strictly built, body-checked code object.\n"
-        "alignas(16) static const unsigned char iq4nl_object[] = {\n" +
-        ",".join(str(byte) for byte in data) + "\n};\n")
+        "alignas(16) static const unsigned char iq4nl_object[] = {\n"
+        + ",".join(str(byte) for byte in data)
+        + "\n};\n"
+    )
     print("IQ4_NL packaged HSACO SHA256:", hashlib.sha256(data).hexdigest(), flush=True)
     return directory

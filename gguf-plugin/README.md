@@ -85,12 +85,32 @@ See [GGUF loading](docs/loading.md) for options, memory bounds, and test command
 
 ## Experimental gfx90a IQ4_NL routed W2
 
-`VLLM_GGUF_IQ4NL_M1_BF16=1` opts into the native BF16 consumer for logical
-one-token/top-k-10 routed W2 only. The default is **0** (reference/rollback).
-The native backend switch must also remain enabled. Unsupported inputs and an
-unavailable optional implementation keep the existing dispatch. Invalid Boolean
-values fail at import. Shared experts, PLE, other quants and other logical M
-values are not selected.
+The optional consumer is not part of a normal ROCm build. Build it explicitly
+with the same ROCm root that PyTorch uses:
+
+```bash
+ROCM_HOME=/opt/rocm-7.2.1 \
+VLLM_GGUF_BUILD_IQ4NL_M1_BF16=1 \
+uv pip install -e . --no-build-isolation
+```
+
+A normal ROCm build omits this optional extension and keeps the existing GGUF
+backend. Set `VLLM_GGUF_BUILD_IQ4NL_M1_BF16=0` to request that build explicitly.
+The build flag accepts `1/true/yes/on` and `0/false/no/off`. Invalid values stop
+the build. This build flag does not change the runtime flag.
+
+The consumer build uses the resolved PyTorch `ROCM_HOME` for both extensions and
+the strict device compiler. `ROCM_HOME` and `ROCM_PATH`, when set, must resolve
+to the same directory. The build reports that directory. A missing root, missing
+tool, body mismatch, or loader ABI mismatch stops the requested build. The build
+does not replace a failed consumer with an unchecked object.
+
+`VLLM_GGUF_IQ4NL_M1_BF16=1` opts into the installed BF16 consumer for logical
+one-token/top-k-10 routed W2 only. The runtime default is **0**
+(reference/rollback). The native backend switch must also remain enabled.
+Unsupported inputs and an unavailable optional implementation keep the existing
+dispatch. Invalid Boolean values fail at import. Shared experts, PLE, other
+quants and other logical M values are not selected.
 
 The consumer reads unchanged interleaved GGUF bytes: 18 bytes per 32 weights,
 360 bytes per K=640 row, stored byte factor 1.000000. It accepts contiguous
@@ -99,12 +119,25 @@ route IDs on one gfx90a device. Output is BF16 `[10,2560]` before the existing
 routing-weight multiplication and MoE reduction. Negative-ID clamping keeps
 `VLLM_GGUF_MOE_CLAMP_IDS` semantics; raw invalid IDs produce zeros.
 
-ROCm builds compile the device source in isolation with strict FP32 denormal
-handling and contraction disabled, check its executed-body/descriptor/metadata
-hashes, and embed the code object in a separate host extension. No runtime
-compiler, external artifact path, repack or preparation kernel is needed.
-Weight finalization resolves the module before graph capture. A codegen change
-fails the build and requires full independent kernel review.
+Requested consumer builds compile the device source in isolation with strict
+FP32 denormal handling and contraction disabled. They validate the AMD
+heterogeneous system architecture ABI, load mappings, dynamic entry, executed
+body, descriptor, and metadata. They then
+embed the code object in a separate host extension. No runtime compiler,
+external artifact path, repack, or preparation kernel is needed. Weight
+finalization resolves the module before graph capture. A codegen or loader ABI
+change fails the requested build and requires full independent kernel review.
+The object check permits the path-derived HIP CUID, its correct lookup-table
+entries, and nonallocated comment and static-table bookkeeping to differ.
+The check does not permit a different function, descriptor, load map, or target.
+The module cache lasts for the process and supports at most 128 device ordinals.
+Device reset and arbitrary HIP context replacement are not supported.
+
+Run the build and wrapper regression tests with GPU devices hidden. The build
+suite compiles the accepted source when the ROCm tools are present. It does not
+execute the device object. For a no-device-contact CPU test, use a native
+device-open deny guard as well as a Python HIP initialization guard. Fake CUDA
+tensors can query the native driver even when Torch reports HIP uninitialized.
 
 The accepted arithmetic repair is substantial: it uses two complementary
 exponent channels (80 rather than 40 BF16 MFMA instructions), 41 rather than

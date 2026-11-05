@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import os
 import pathlib
@@ -23,13 +24,32 @@ def _should_build_extension() -> bool:
     return not any(command in packaging_commands for command in sys.argv[1:])
 
 
+def _boolean_setting(name: str, default: bool = False) -> bool:
+    value = os.environ.get(name)
+    if value is None:
+        return default
+    normalized = value.strip().lower()
+    if normalized in {"1", "true", "yes", "on"}:
+        return True
+    if normalized in {"0", "false", "no", "off"}:
+        return False
+    raise RuntimeError(f"{name} must be a Boolean value, got {value!r}")
+
+
 setup_kwargs: dict = {"version": _package_version()}
 
 if _should_build_extension():
     import torch
-    from torch.utils.cpp_extension import BuildExtension, CUDAExtension
+    from torch.utils import cpp_extension
 
+    BuildExtension = cpp_extension.BuildExtension
+    CUDAExtension = cpp_extension.CUDAExtension
     is_rocm = getattr(torch.version, "hip", None) is not None
+    build_iq4nl = _boolean_setting("VLLM_GGUF_BUILD_IQ4NL_M1_BF16")
+    if build_iq4nl and not is_rocm:
+        raise RuntimeError(
+            "VLLM_GGUF_BUILD_IQ4NL_M1_BF16 requires a ROCm PyTorch build"
+        )
 
     nvcc_args = [
         "-O3",
@@ -43,11 +63,12 @@ if _should_build_extension():
 
     class GGUFBuildExtension(BuildExtension):
         def build_extensions(self):
-            if is_rocm:
+            if build_iq4nl:
                 from iq4nl_build import build_object
 
                 generated = build_object(
-                    pathlib.Path(self.build_temp).resolve() / "iq4nl"
+                    pathlib.Path(self.build_temp).resolve() / "iq4nl",
+                    rocm_root=cpp_extension.ROCM_HOME,
                 )
                 for extension in self.extensions:
                     if extension.name == "vllm_gguf_plugin._C_iq4nl":
@@ -55,13 +76,20 @@ if _should_build_extension():
             super().build_extensions()
 
     iq4nl_extensions = []
-    if is_rocm:
-        iq4nl_extensions.append(CUDAExtension(
-            name="vllm_gguf_plugin._C_iq4nl",
-            sources=["vllm_gguf_plugin/csrc/iq4nl_host.cpp"],
-            py_limited_api=True,
-            extra_compile_args={"cxx": ["-O3", "-std=c++17", "-DUSE_CUDA"]},
-        ))
+    if build_iq4nl:
+        from iq4nl_build import resolve_rocm_root
+
+        # CUDAExtension and the strict device build must use the same root.
+        cpp_extension.ROCM_HOME = str(resolve_rocm_root(cpp_extension.ROCM_HOME))
+        print("IQ4_NL extension ROCm root:", cpp_extension.ROCM_HOME, flush=True)
+        iq4nl_extensions.append(
+            CUDAExtension(
+                name="vllm_gguf_plugin._C_iq4nl",
+                sources=["vllm_gguf_plugin/csrc/iq4nl_host.cpp"],
+                py_limited_api=True,
+                extra_compile_args={"cxx": ["-O3", "-std=c++17", "-DUSE_CUDA"]},
+            )
+        )
 
     setup_kwargs.update(
         ext_modules=[
@@ -81,7 +109,8 @@ if _should_build_extension():
                     "nvcc": nvcc_args,
                 },
             )
-        ] + iq4nl_extensions,
+        ]
+        + iq4nl_extensions,
         cmdclass={"build_ext": GGUFBuildExtension},
         options={"bdist_wheel": {"py_limited_api": "cp310"}},
     )
