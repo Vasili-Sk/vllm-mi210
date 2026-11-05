@@ -287,6 +287,33 @@ def test_nonexecuted_comment_change_passes(object_bytes):
     build.verify_object(bytes(data))
 
 
+@pytest.mark.parametrize(
+    "section,field,byte",
+    [
+        (section, field, byte)
+        for section in (
+            b".note",
+            b".dynstr",
+            b".rodata",
+            b".text",
+            b".relro_padding",
+            b".bss",
+        )
+        for field in (40, 44)
+        for byte in range(4)
+    ],
+)
+def test_allocated_zero_link_info_single_byte_mutations_reject(
+    object_bytes, section, field, byte
+):
+    header, _, _, named = build._parse_elf(object_bytes)
+    data = bytearray(object_bytes)
+    at = header[6] + named[section][0] * 64 + field + byte
+    data[at] ^= 1
+    with pytest.raises(RuntimeError, match="loader section links changed"):
+        build.verify_object(bytes(data))
+
+
 @pytest.mark.parametrize("field,value", [(0, 2**64 - 1), (1, 2**64 - 1)])
 def test_section_extents_are_bounded(object_bytes, field, value):
     header, _, _, named = build._parse_elf(object_bytes)

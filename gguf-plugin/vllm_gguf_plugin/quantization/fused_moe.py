@@ -39,9 +39,7 @@ from .params import (
 from .utils import MMVQ_QUANT_TYPES, logger
 
 
-def _use_grouped_moe(
-    num_tokens: int, weight_type: int, weight_type2: int
-) -> bool:
+def _use_grouped_moe(num_tokens: int, weight_type: int, weight_type2: int) -> bool:
     return (
         num_tokens > 64
         and int(weight_type) in TRITON_MOE_SUPPORTED_TYPES
@@ -71,9 +69,7 @@ def _fused_moe_gguf(
     from vllm.model_executor.layers.fused_moe.fused_moe import moe_align_block_size
 
     out_hidden_states = torch.empty_like(x)
-    if (
-        _use_grouped_moe(x.shape[0], weight_type, weight_type2)
-    ):
+    if _use_grouped_moe(x.shape[0], weight_type, weight_type2):
         num_tokens, _ = x.shape
         E, N, _ = w1.shape
         top_k = topk_ids.shape[1]
@@ -117,7 +113,9 @@ def _fused_moe_gguf(
             )
         else:
             w2_sorted_ids, w2_expert_ids, w2_num_post_padded = (
-                sorted_token_ids, expert_ids, num_tokens_post_padded
+                sorted_token_ids,
+                expert_ids,
+                num_tokens_post_padded,
             )
         out = ops.ggml_moe_a8(
             out,
@@ -142,9 +140,7 @@ def _fused_moe_gguf(
         out = ops.ggml_moe_a8_vec(x, w1, topk_ids, top_k, weight_type, N, num_tokens)
         out = act(out)
 
-        out = iq4nl.routed_w2(
-            out, w2, topk_ids, weight_type2, num_tokens, top_k
-        )
+        out = iq4nl.routed_w2(out, w2, topk_ids, weight_type2, num_tokens, top_k)
         out = out.reshape(num_tokens, top_k, w2.shape[1]).mul_(
             topk_weights.view(num_tokens, top_k, 1)
         )

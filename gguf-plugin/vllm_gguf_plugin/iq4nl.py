@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Native interleaved IQ4_NL v1, logical M1/top-k10 routed W2 only."""
 
 import torch
@@ -29,14 +30,25 @@ def prepare(w: torch.Tensor, quant_type: int) -> None:
     """Resolve the packaged module during weight finalization, never in capture."""
     from . import ops
 
-    if (_ENABLED and _AVAILABLE and ops._CUDA_ENABLED and quant_type == 20 and
-            tuple(w.shape) == (512, 2560, 360) and is_gfx90a_tensor(w)):
+    if (
+        _ENABLED
+        and _AVAILABLE
+        and ops._CUDA_ENABLED
+        and quant_type == 20
+        and tuple(w.shape) == (512, 2560, 360)
+        and is_gfx90a_tensor(w)
+    ):
         torch.ops._C_gguf_iq4nl.prepare(w.device.index)
 
 
 def eligible(x, w, ids, quant_type, logical_tokens, logical_top_k) -> bool:
-    if not (_ENABLED and _AVAILABLE and quant_type == 20 and
-            logical_tokens == 1 and logical_top_k == 10):
+    if not (
+        _ENABLED
+        and _AVAILABLE
+        and quant_type == 20
+        and logical_tokens == 1
+        and logical_top_k == 10
+    ):
         return False
     if not is_gfx90a_tensor(x) or w.device != x.device or ids.device != x.device:
         return False
@@ -45,14 +57,21 @@ def eligible(x, w, ids, quant_type, logical_tokens, logical_top_k) -> bool:
         (x, torch.bfloat16, (10, 640), (640, 1), 16),
         (ids, torch.int32, (1, 10), (10, 1), 4),
     ):
-        if (tensor.dtype != dtype or tuple(tensor.shape) != shape or
-                tuple(tensor.stride()) != strides or tensor.data_ptr() % alignment):
+        if (
+            tensor.dtype != dtype
+            or tuple(tensor.shape) != shape
+            or tuple(tensor.stride()) != strides
+            or tensor.data_ptr() % alignment
+        ):
             return False
-    ranges = [(t.data_ptr(), t.data_ptr() + t.numel() * t.element_size())
-              for t in (x, w, ids)]
-    return all(a1 <= b0 or b1 <= a0
-               for i, (a0, a1) in enumerate(ranges)
-               for b0, b1 in ranges[i + 1:])
+    ranges = [
+        (t.data_ptr(), t.data_ptr() + t.numel() * t.element_size()) for t in (x, w, ids)
+    ]
+    return all(
+        a1 <= b0 or b1 <= a0
+        for i, (a0, a1) in enumerate(ranges)
+        for b0, b1 in ranges[i + 1 :]
+    )
 
 
 def routed_w2(x, w, ids, quant_type, logical_tokens, logical_top_k):
@@ -62,8 +81,9 @@ def routed_w2(x, w, ids, quant_type, logical_tokens, logical_top_k):
     if ops._CUDA_ENABLED and eligible(
         x, w, ids, quant_type, logical_tokens, logical_top_k
     ):
-        if boolean_setting("VLLM_GGUF_MOE_CLAMP_IDS", False,
-                           legacy_name="VLLM_GSQ_MOE_CLAMP_IDS"):
+        if boolean_setting(
+            "VLLM_GGUF_MOE_CLAMP_IDS", False, legacy_name="VLLM_GSQ_MOE_CLAMP_IDS"
+        ):
             ids = ids.clamp_min(0)
         return torch.ops._C_gguf_iq4nl.w2(x, w, ids)
     return ops.ggml_moe_a8_vec(

@@ -8,7 +8,7 @@ import struct
 import subprocess
 from pathlib import Path
 
-SOURCE_SHA = "ea94378c41a297f3bf298622a2d27a2df657b633fe76650dfa7d23b39ae0f97c"
+SOURCE_SHA = "73832e07a66a42db17b8c94d96809f74d0df8b256ba10a2f09bdb529dcb75ebd"
 TEXT_SHA = "d4d809f62817108de7978cac77a92c2afbe5555680707b166895d530129b6032"
 SYMBOL_SHA = "138b33a079e4dfca09f1e02eff035b68290cf8cbf808b6b9b6f7cf6cd46b303c"
 FUNCTION_NAME = b"c195_iq4nl_m1_w2"
@@ -251,6 +251,16 @@ def _verify_loader_identity(data: bytes):
                 "FULL quant verification required"
             )
 
+    for name in (
+        b".note",
+        b".dynstr",
+        b".rodata",
+        b".text",
+        b".relro_padding",
+        b".bss",
+    ):
+        if named[name][1][6:8] != (0, 0):
+            raise RuntimeError("IQ4_NL loader section links changed")
     for name, link_name, info in (
         (b".dynsym", b".dynstr", 1),
         (b".gnu.hash", b".dynsym", 0),
