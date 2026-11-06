@@ -192,17 +192,38 @@ def test_missing_tools_fail_before_compile(monkeypatch, tmp_path, clean_roots):
 
 
 @pytest.fixture(scope="module")
-def object_bytes(tmp_path_factory):
+def object_directory(tmp_path_factory):
     """A real source rebuild is the positive control; no GPU is used."""
     root = os.environ.get("ROCM_HOME") or os.environ.get("ROCM_PATH") or "/opt/rocm"
     if not (Path(root) / "bin/hipcc").is_file():
         pytest.skip("strict ROCm compiler unavailable")
-    directory = build.build_object(tmp_path_factory.mktemp("object"), root)
-    return (directory / "iq4_nl_m1.hsaco").read_bytes()
+    return build.build_object(tmp_path_factory.mktemp("object"), root)
+
+
+@pytest.fixture(scope="module")
+def object_bytes(object_directory):
+    return (object_directory / "iq4_nl_m1.hsaco").read_bytes()
+
+
+@pytest.fixture(scope="module")
+def dense_object_bytes(object_directory):
+    return (object_directory / "iq4_nl_dense_c257.hsaco").read_bytes()
 
 
 def test_rebuilt_object_passes(object_bytes):
     build.verify_object(object_bytes)
+
+
+def test_rebuilt_dense_object_is_promoted_artifact(dense_object_bytes):
+    build.verify_dense_object(dense_object_bytes)
+    assert (
+        build.hashlib.sha256(dense_object_bytes).hexdigest() == build.DENSE_OBJECT_SHA
+    )
+
+
+def test_dense_headers_are_generated(object_directory):
+    assert (object_directory / "iq4nl_object.h").is_file()
+    assert (object_directory / "iq4nl_dense_object.h").is_file()
 
 
 def test_accepted_container_passes():
@@ -374,3 +395,17 @@ def test_source_mismatch_fails_closed(monkeypatch, tmp_path, clean_roots):
     monkeypatch.setattr(build.subprocess, "run", lambda *a, **k: pytest.fail("compile"))
     with pytest.raises(RuntimeError, match="accepted source changed"):
         build.build_object(tmp_path)
+
+
+def test_dense_source_mismatch_fails_closed(monkeypatch, tmp_path, clean_roots):
+    monkeypatch.setattr(build, "DENSE_SOURCE_SHA", "0" * 64)
+    monkeypatch.setattr(build.subprocess, "run", lambda *a, **k: pytest.fail("compile"))
+    with pytest.raises(RuntimeError, match="dense assembly changed"):
+        build.build_object(tmp_path)
+
+
+def test_dense_artifact_corruption_rejects(dense_object_bytes):
+    data = bytearray(dense_object_bytes)
+    data[len(data) // 2] ^= 1
+    with pytest.raises(RuntimeError, match="dense artifact changed"):
+        build.verify_dense_object(bytes(data))

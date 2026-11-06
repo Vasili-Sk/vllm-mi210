@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import torch
 
@@ -197,6 +198,10 @@ def ggml_mul_mat_vec_a8(
     quant_type: int,
     row: int,
 ) -> torch.Tensor:
+    from . import iq4nl
+
+    if _CUDA_ENABLED and iq4nl.dense_eligible(W, X, quant_type, row):
+        return iq4nl.dense(W, X)
     if _cuda_kernel_available("ggml_mul_mat_vec_a8", quant_type):
         return torch.ops._C_gguf.ggml_mul_mat_vec_a8(W, X, quant_type, row)
     return ggml_mul_mat_a8_triton(W, X, quant_type, row)
@@ -358,9 +363,7 @@ def ggml_moe_get_block_size(
 ) -> int:
     if _cuda_gemm_kernel_available("ggml_moe_get_block_size", quant_type):
         return torch.ops._C_gguf.ggml_moe_get_block_size(quant_type)
-    return get_triton_moe_block_m(
-        quant_type, tokens, X=X, W=W, row=row, top_k=top_k
-    )
+    return get_triton_moe_block_m(quant_type, tokens, X=X, W=W, row=row, top_k=top_k)
 
 
 def moe_sum(input: torch.Tensor, output: torch.Tensor) -> None:

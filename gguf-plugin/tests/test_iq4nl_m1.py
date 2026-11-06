@@ -44,8 +44,21 @@ def inputs(monkeypatch):
     return x, w, ids
 
 
+@pytest.fixture
+def dense_inputs(monkeypatch):
+    monkeypatch.setattr(iq4nl, "_AVAILABLE", True)
+    monkeypatch.setattr(iq4nl, "is_gfx90a_tensor", lambda _: True)
+    w = TensorMetadata((2560, 360), torch.uint8, (360, 1), 0x10000000)
+    x = TensorMetadata((1, 640), torch.bfloat16, (640, 1), 0x30000000)
+    return w, x
+
+
 def test_exact_contract_accepts_metadata(inputs):
     assert iq4nl.eligible(*inputs, 20, 1, 10)
+
+
+def test_exact_dense_contract_accepts_metadata(dense_inputs):
+    assert iq4nl.dense_eligible(*dense_inputs, 20, 2560)
 
 
 @pytest.mark.parametrize(
@@ -76,6 +89,30 @@ def test_logical_geometry_not_inferred_from_physical_shape(inputs, quant, m, k):
 def test_unsupported_metadata_rejects(inputs, index, attribute, value):
     setattr(inputs[index], attribute, value)
     assert not iq4nl.eligible(*inputs, 20, 1, 10)
+
+
+@pytest.mark.parametrize(
+    "index,attribute,value",
+    [
+        (0, "dtype", torch.int8),
+        (0, "shape", (2559, 360)),
+        (0, "_strides", (361, 1)),
+        (0, "_pointer", 0x10000001),
+        (1, "dtype", torch.float16),
+        (1, "shape", (2, 640)),
+        (1, "_strides", (641, 1)),
+        (1, "device", torch.device("cuda:1")),
+        (1, "_pointer", 0x10000000),
+    ],
+)
+def test_unsupported_dense_metadata_rejects(dense_inputs, index, attribute, value):
+    setattr(dense_inputs[index], attribute, value)
+    assert not iq4nl.dense_eligible(*dense_inputs, 20, 2560)
+
+
+@pytest.mark.parametrize("quant,row", [(19, 2560), (20, 2559), (20, 512)])
+def test_wrong_dense_operation_rejects(dense_inputs, quant, row):
+    assert not iq4nl.dense_eligible(*dense_inputs, quant, row)
 
 
 @pytest.mark.parametrize("reason", ["absent", "architecture", "backend-off"])
@@ -189,6 +226,86 @@ def test_logical_fallback_preserves_exact_arguments(monkeypatch, inputs, quant, 
     assert calls == [(*inputs, 1, quant, 2560, m * k)]
 
 
+def test_dense_dispatch_and_fallback_coexist(monkeypatch, dense_inputs, inputs):
+    from types import SimpleNamespace
+
+    monkeypatch.setattr(ops, "_CUDA_ENABLED", True)
+    calls = []
+    monkeypatch.setattr(
+        torch.ops,
+        "_C_gguf_iq4nl",
+        SimpleNamespace(
+            dense=lambda *a: calls.append(("dense", a)) or "dense-native",
+            w2=lambda *a: calls.append(("w2", a)) or "w2-native",
+        ),
+    )
+    monkeypatch.setattr(
+        torch.ops,
+        "_C_gguf",
+        SimpleNamespace(
+            ggml_mul_mat_vec_a8=lambda *a: calls.append(("old", a)) or "old"
+        ),
+    )
+    monkeypatch.setattr(ops, "_CUDA_GEMV_QUANT_TYPES", frozenset({20}))
+
+    w, x = dense_inputs
+    assert ops.ggml_mul_mat_vec_a8(w, x, 20, 2560) == "dense-native"
+    wrong_x = TensorMetadata((2, 640), torch.bfloat16, (640, 1), 0x30000000)
+    assert ops.ggml_mul_mat_vec_a8(w, wrong_x, 20, 2560) == "old"
+    assert iq4nl.routed_w2(*inputs, 20, 1, 10) == "w2-native"
+    assert [name for name, _ in calls] == ["dense", "old", "w2"]
+
+
+def test_prepare_resolves_dense_before_capture(monkeypatch, dense_inputs):
+    from types import SimpleNamespace
+
+    calls = []
+    monkeypatch.setattr(ops, "_CUDA_ENABLED", True)
+    monkeypatch.setattr(
+        torch.ops,
+        "_C_gguf_iq4nl",
+        SimpleNamespace(prepare=lambda device: calls.append(device)),
+    )
+    w, _ = dense_inputs
+    iq4nl.prepare(w, 20)
+    assert calls == [0]
+    w.shape = (2560, 359)
+    iq4nl.prepare(w, 20)
+    assert calls == [0]
+
+
+def test_linear_lifecycle_prepares_final_dense_weight(monkeypatch, dense_inputs):
+    from types import SimpleNamespace
+
+    from vllm_gguf_plugin.quantization.linear import GGUFLinearMethod
+
+    w, _ = dense_inputs
+    layer = SimpleNamespace(weight=w, weight_type=SimpleNamespace(weight_type=20))
+    method = object.__new__(GGUFLinearMethod)
+    order = []
+    monkeypatch.setattr(
+        method,
+        "_materialize_gguf_parameters",
+        lambda target: order.append(("materialize", target)),
+    )
+    monkeypatch.setattr(
+        method,
+        "_create_padded_weight_param",
+        lambda target: order.append(("pad", target)),
+    )
+    monkeypatch.setattr(
+        iq4nl,
+        "prepare",
+        lambda weight, quant: order.append(("prepare", weight, quant)),
+    )
+    method.process_weights_after_loading(layer)
+    assert order == [
+        ("materialize", layer),
+        ("pad", layer),
+        ("prepare", w, 20),
+    ]
+
+
 @pytest.mark.parametrize("clamp", [False, True])
 def test_successful_wrapper_and_clamp_forwarding(monkeypatch, inputs, clamp):
     from types import SimpleNamespace
@@ -227,6 +344,7 @@ if extension:
 else:
     library = torch.library.Library('_C_gguf_iq4nl', 'DEF')
     library.define('w2(Tensor X, Tensor W, Tensor ids) -> Tensor')
+    library.define('dense(Tensor X, Tensor W) -> Tensor')
 sys.modules['vllm_gguf_plugin._C_iq4nl'] = types.ModuleType('_C_iq4nl')
 from vllm_gguf_plugin import iq4nl
 from torch._subclasses.fake_tensor import FakeTensorMode
@@ -243,6 +361,16 @@ for device in ('meta', 'cuda:0'):
         compiled = torch.compile(operation, backend='eager', fullgraph=True)
         z = compiled(x,w,ids)
         assert z.shape == y.shape and z.stride() == y.stride()
+        dense_x = torch.empty((1,640), dtype=torch.bfloat16, device=device)
+        dense_w = torch.empty((2560,360), dtype=torch.uint8, device=device)
+        def dense_operation(x,w):
+            return torch.ops._C_gguf_iq4nl.dense(x,w)
+        dense_y = dense_operation(dense_x,dense_w)
+        assert dense_y.shape == (1,2560) and dense_y.stride() == (2560,1)
+        assert dense_y.dtype == torch.bfloat16 and dense_y.device == dense_x.device
+        dense_compiled = torch.compile(dense_operation, backend='eager', fullgraph=True)
+        dense_z = dense_compiled(dense_x,dense_w)
+        assert dense_z.shape == dense_y.shape and dense_z.stride() == dense_y.stride()
 assert not torch.cuda.is_initialized()
 print('fake/meta/Dynamo passed; HIP uninitialized')
 """

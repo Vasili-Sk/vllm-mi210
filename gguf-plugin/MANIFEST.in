@@ -2,7 +2,7 @@ include LICENSE
 include README.md
 include iq4nl_build.py
 
-recursive-include vllm_gguf_plugin/csrc *.h *.cpp *.cu *.cuh
+recursive-include vllm_gguf_plugin/csrc *.h *.cpp *.cu *.cuh *.s
 
 global-exclude __pycache__
 global-exclude *.py[cod]

@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Build the independently accepted gfx90a object, isolated from extension flags."""
+"""Build the independently accepted gfx90a objects, isolated from extension flags."""
 
 import hashlib
 import os
@@ -13,6 +13,9 @@ TEXT_SHA = "d4d809f62817108de7978cac77a92c2afbe5555680707b166895d530129b6032"
 SYMBOL_SHA = "138b33a079e4dfca09f1e02eff035b68290cf8cbf808b6b9b6f7cf6cd46b303c"
 FUNCTION_NAME = b"c195_iq4nl_m1_w2"
 DESCRIPTOR_NAME = b"c195_iq4nl_m1_w2.kd"
+DENSE_SOURCE_SHA = "8612e74b2c49f2bbab17caf6ce4886c446e46933ef4bc1dcc7bc3ee2178ea397"
+DENSE_OBJECT_SHA = "c9475ae6167a0bdc72e0b3fa62ad5def41d9c96ccab7e9a7e7e2af0da62bf066"
+DENSE_FUNCTION_NAME = b"c252_iq4nl_dense_p027"
 EXPECTED_IDENT = b"\x7fELF\x02\x01\x01\x40\x04\x00\x00\x00\x00\x00\x00\x00"
 EXPECTED_PROGRAM_HEADERS = (
     (6, 4, 64, 64, 64, 504, 504, 8),
@@ -419,6 +422,24 @@ def verify_object(data: bytes) -> None:
         )
 
 
+def verify_dense_object(data: bytes) -> None:
+    """Bind the packaged dense consumer to the promoted R610 artifact."""
+    digest = hashlib.sha256(data).hexdigest()
+    if digest != DENSE_OBJECT_SHA:
+        raise RuntimeError(
+            "IQ4_NL dense artifact changed: FULL quant verification required"
+        )
+
+
+def _write_header(path: Path, name: str, data: bytes) -> None:
+    path.write_text(
+        "// Generated from the strictly built, body-checked code object.\n"
+        f"alignas(16) static const unsigned char {name}[] = {{\n"
+        + ",".join(str(byte) for byte in data)
+        + "\n};\n"
+    )
+
+
 def resolve_rocm_root(torch_rocm_home=None) -> Path:
     """Use one ROCm root for both the PyTorch extension and strict device build."""
     candidates = []
@@ -446,10 +467,16 @@ def resolve_rocm_root(torch_rocm_home=None) -> Path:
 
 def build_object(directory: Path, rocm_root=None) -> Path:
     directory.mkdir(parents=True, exist_ok=True)
-    source = Path(__file__).parent / "vllm_gguf_plugin/csrc/gguf/iq4_nl_m1.cu"
+    source_root = Path(__file__).parent / "vllm_gguf_plugin/csrc/gguf"
+    source = source_root / "iq4_nl_m1.cu"
+    dense_source = source_root / "iq4_nl_dense_c257.s"
     if hashlib.sha256(source.read_bytes()).hexdigest() != SOURCE_SHA:
         raise RuntimeError(
             "IQ4_NL accepted source changed: FULL quant verification required"
+        )
+    if hashlib.sha256(dense_source.read_bytes()).hexdigest() != DENSE_SOURCE_SHA:
+        raise RuntimeError(
+            "IQ4_NL dense assembly changed: FULL quant verification required"
         )
     rocm = resolve_rocm_root(rocm_root)
     tools = (rocm / "bin/hipcc", rocm / "llvm/bin/clang", rocm / "llvm/bin/ld.lld")
@@ -467,6 +494,8 @@ def build_object(directory: Path, rocm_root=None) -> Path:
     assembly, obj, code = [
         directory / f"iq4_nl_m1.{suffix}" for suffix in ("s", "o", "hsaco")
     ]
+    dense_obj = directory / "iq4_nl_dense_c257.o"
+    dense_code = directory / "iq4_nl_dense_c257.hsaco"
     commands = [
         [
             str(tools[0]),
@@ -491,6 +520,17 @@ def build_object(directory: Path, rocm_root=None) -> Path:
             str(obj),
         ],
         [str(tools[2]), "-shared", str(obj), "-o", str(code)],
+        [
+            str(tools[1]),
+            "-target",
+            "amdgcn-amd-amdhsa",
+            "-mcpu=gfx90a",
+            "-c",
+            str(dense_source),
+            "-o",
+            str(dense_obj),
+        ],
+        [str(tools[2]), "-shared", str(dense_obj), "-o", str(dense_code)],
     ]
     # Ambient HIP/C++ flags must not reinterpret the accepted device arithmetic.
     env = os.environ.copy()
@@ -507,12 +547,15 @@ def build_object(directory: Path, rocm_root=None) -> Path:
         print("IQ4_NL strict build:", " ".join(command), flush=True)
         subprocess.run(command, env=env, check=True, timeout=120)
     data = code.read_bytes()
+    dense_data = dense_code.read_bytes()
     verify_object(data)
-    (directory / "iq4nl_object.h").write_text(
-        "// Generated from the strictly built, body-checked code object.\n"
-        "alignas(16) static const unsigned char iq4nl_object[] = {\n"
-        + ",".join(str(byte) for byte in data)
-        + "\n};\n"
+    verify_dense_object(dense_data)
+    _write_header(directory / "iq4nl_object.h", "iq4nl_object", data)
+    _write_header(directory / "iq4nl_dense_object.h", "iq4nl_dense_object", dense_data)
+    print("IQ4_NL routed HSACO SHA256:", hashlib.sha256(data).hexdigest(), flush=True)
+    print(
+        "IQ4_NL dense HSACO SHA256:",
+        hashlib.sha256(dense_data).hexdigest(),
+        flush=True,
     )
-    print("IQ4_NL packaged HSACO SHA256:", hashlib.sha256(data).hexdigest(), flush=True)
     return directory
