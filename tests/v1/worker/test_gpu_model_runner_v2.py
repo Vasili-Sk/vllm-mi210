@@ -3,6 +3,7 @@
 
 import contextlib
 from types import SimpleNamespace
+from unittest.mock import MagicMock
 
 import pytest
 import torch
@@ -295,3 +296,89 @@ def test_capture_model_profile_only_skips_lock(monkeypatch):
     runner.capture_model(profile_only=True)
 
     assert lock_calls == []
+
+
+@pytest.mark.parametrize("admit_request", [False, True])
+def test_add_requests_flushes_sampler_only_on_admission(admit_request):
+    """Idle decode preserves sampler buffers; new requests flush their state."""
+    runner = MagicMock()
+    runner.adaptive_verification = None
+    runner.pooling_runner = None
+    runner.encoder_cache = None
+    runner.is_last_pp_rank = True
+    runner.req_states.req_id_to_index = {"req": 0}
+    request = SimpleNamespace(
+        req_id="req",
+        prefill_token_ids=[1],
+        prompt_len=1,
+        sampling_params=SimpleNamespace(max_tokens=8),
+        num_computed_tokens=0,
+        block_ids=([1],),
+        lora_request=None,
+    )
+    output = SimpleNamespace(scheduled_new_reqs=[request] if admit_request else [])
+
+    GPUModelRunner.add_requests(runner, output)
+
+    assert runner.sampler.apply_staged_writes.call_count == int(admit_request)
+    assert runner.req_states.apply_staged_writes.call_count == int(admit_request)
+    assert runner.model_state.apply_staged_writes.call_count == int(admit_request)
+
+
+@pytest.mark.parametrize("profile_only", [False, True])
+def test_capture_model_releases_warmup_cache_before_memory_read(
+    monkeypatch, profile_only
+):
+    """Both capture passes release unused warmup storage before accounting."""
+    runner = _make_capture_runner(captured=True)
+    events = []
+    runner.cudagraph_manager.capture = lambda *a, **kw: events.append("capture")
+    monkeypatch.setattr(
+        model_runner_module, "freeze_gc_for_cudagraph_capture", contextlib.nullcontext
+    )
+    monkeypatch.setattr(
+        torch.accelerator, "empty_cache", lambda: events.append("empty")
+    )
+
+    def memory_info():
+        events.append("read")
+        return (1 << 30, 1 << 30)
+
+    monkeypatch.setattr(torch.accelerator, "get_memory_info", memory_info)
+    monkeypatch.setattr(
+        model_runner_module, "lock_workspace", lambda: events.append("lock")
+    )
+
+    runner.capture_model(profile_only=profile_only)
+
+    expected = ["empty", "read", "capture", "empty", "read"]
+    assert events == expected + ([] if profile_only else ["lock"])
+
+
+@pytest.mark.parametrize("is_cpu", [False, True])
+def test_dummy_sampler_profile_matches_warmup_params(monkeypatch, is_cpu):
+    """Accelerator profiling includes warmup costs; CPU keeps one pass."""
+    runner = GPUModelRunner.__new__(GPUModelRunner)
+    runner.model = SimpleNamespace(compute_logits=lambda hidden: torch.zeros(2, 64))
+    runner.input_buffers = None
+    runner.sampler = MagicMock()
+    monkeypatch.setattr(
+        model_runner_module.InputBatch, "make_dummy", lambda *args: object()
+    )
+    monkeypatch.setattr(
+        model_runner_module,
+        "current_platform",
+        SimpleNamespace(is_cpu=lambda: is_cpu),
+        raising=False,
+    )
+
+    runner._dummy_sampler_run(torch.zeros(2, 4))
+
+    assert runner.sampler.call_count == (1 if is_cpu else 2)
+    assert runner.sampler.apply_staged_writes.call_count == (0 if is_cpu else 1)
+    assert runner.sampler.add_request.call_count == (0 if is_cpu else 2)
+    if not is_cpu:
+        for index, call in enumerate(runner.sampler.add_request.call_args_list):
+            req_idx, prompt_len, params = call.args
+            assert (req_idx, prompt_len) == (index, 1)
+            assert params.top_k == 50

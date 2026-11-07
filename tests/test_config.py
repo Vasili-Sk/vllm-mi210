@@ -239,6 +239,52 @@ def test_v2_model_runner_env_tri_state(monkeypatch, env_value, expected):
     assert envs.VLLM_USE_V2_MODEL_RUNNER is expected
 
 
+@pytest.mark.parametrize(
+    ("arch", "use_aiter", "graph_mode", "expected"),
+    [
+        ("gfx90a", True, CUDAGraphMode.FULL_DECODE_ONLY, ["native"]),
+        ("gfx942", True, CUDAGraphMode.FULL_DECODE_ONLY, ["aiter", "native"]),
+        ("gfx942", False, CUDAGraphMode.FULL_DECODE_ONLY, ["native"]),
+        ("gfx942", True, CUDAGraphMode.NONE, ["native"]),
+        ("gfx1201", True, CUDAGraphMode.FULL_DECODE_ONLY, ["native"]),
+    ],
+)
+def test_rocm_rmsnorm_priority_excludes_gfx90a(
+    monkeypatch, arch, use_aiter, graph_mode, expected
+):
+    """The default guard excludes gfx90a without disabling supported providers."""
+    import amdsmi
+    import torch
+
+    # Import ROCm platform metadata without opening a GPU device.
+    monkeypatch.setattr(amdsmi, "amdsmi_init", lambda *args, **kwargs: None)
+    monkeypatch.setattr(amdsmi, "amdsmi_shut_down", lambda: None)
+    monkeypatch.setattr(amdsmi, "amdsmi_get_processor_handles", lambda: [])
+    monkeypatch.setattr(
+        torch.cuda,
+        "get_device_properties",
+        lambda *args: SimpleNamespace(gcnArchName=arch),
+    )
+    from vllm.platforms import rocm
+
+    monkeypatch.setattr(rocm, "on_gfx90a", lambda: arch == "gfx90a")
+    monkeypatch.setattr(rocm, "on_rdna4", lambda: arch == "gfx1201")
+    monkeypatch.setattr(envs, "VLLM_ROCM_USE_AITER", use_aiter)
+    monkeypatch.setattr(envs, "VLLM_ROCM_USE_AITER_RMSNORM", True)
+    config = SimpleNamespace(
+        compilation_config=SimpleNamespace(
+            backend="inductor",
+            mode=CompilationMode.VLLM_COMPILE,
+            cudagraph_mode=graph_mode,
+        )
+    )
+
+    priority = rocm.RocmPlatform.get_default_ir_op_priority(config)
+
+    assert priority.rms_norm == expected
+    assert priority.fused_add_rms_norm == expected
+
+
 def test_rocm_keeps_compiled_deepseek_defaults(monkeypatch):
     """ROCm keeps the DSA models (DeepSeek V3.2/V4, GLM-5.2) on their compiled
     MRV1 paths and off breakable cudagraphs by default."""
