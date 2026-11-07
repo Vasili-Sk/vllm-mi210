@@ -334,6 +334,20 @@ def test_qsa_circular_buffer_metadata_keeps_only_each_requests_suffix() -> None:
     assert builder.build(0, common).slot_mapping.tolist() == [-1] * 16
 
 
+@pytest.mark.parametrize("physical_block", [-1, 0, 1])
+def test_qsa_circular_slot_mapping_rejects_null_block(physical_block: int) -> None:
+    """Only a real cache block owns ring slots; null and absent blocks do not."""
+    slots = qsa_cache.circular_qsa_slot_mapping(
+        torch.tensor([[physical_block]], dtype=torch.int32),
+        torch.zeros(4, dtype=torch.int32),
+        torch.arange(4),
+        4,
+        query_start_loc=torch.tensor([0, 4], dtype=torch.int32),
+    )
+    expected = [4, 5, 6, 7] if physical_block > 0 else [-1] * 4
+    assert slots.tolist() == expected
+
+
 @pytest.mark.parametrize("chunk_start", list(range(8)))
 def test_qsa_circular_buffer_survives_one_speculative_step(chunk_start: int) -> None:
     """A speculative step must not overwrite the open group's committed keys.
