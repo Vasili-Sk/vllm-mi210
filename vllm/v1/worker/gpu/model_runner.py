@@ -2144,7 +2144,11 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             del self.kv_cache_config
         if hasattr(self, "model_state") and self.model_state.supports_mm_inputs:
             self.model_state.encoder_runner.clear()
-        free_before_shutdown(self.vllm_config)
+        free_before_shutdown(
+            self.vllm_config,
+            getattr(self, "model", None),
+            getattr(getattr(self, "speculator", None), "model", None),
+        )
         if hasattr(self, "model_state"):
             del self.model_state
         # Detach the layer-level KV/state cache tensors before dropping the

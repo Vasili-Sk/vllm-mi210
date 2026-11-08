@@ -24,6 +24,12 @@ class _PreparedState(TypedDict):
 _PREPARED: dict[int, _PreparedState] = {}
 
 
+def _release_model_prepared_state(model: torch.nn.Module) -> None:
+    """Release this model's prepared tensors after its graphs are torn down."""
+    for module in model.modules():
+        _PREPARED.pop(id(module), None)
+
+
 def _native_ops_available() -> bool:
     return (
         hasattr(torch.ops, "_rocm_C")

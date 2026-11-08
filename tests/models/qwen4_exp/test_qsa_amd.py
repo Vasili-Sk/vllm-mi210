@@ -1,7 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import gc
 import math
+import weakref
 from types import SimpleNamespace
 from typing import Any
 
@@ -30,6 +32,48 @@ requires_qsa_kernels = pytest.mark.skipif(
     not HAS_TRITON,
     reason="AMD QSA kernels require Triton",
 )
+
+
+def test_qsa_prepared_state_release_preserves_other_model_and_owner(monkeypatch):
+    from vllm.models.qwen4_exp.amd.ops import qsa_fused
+
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+    rope = torch.ones(4, dtype=torch.bfloat16)
+    monkeypatch.setattr(qsa_fused, "_rope_state", lambda module, like: (True, rope))
+
+    def make_model():
+        indexer = torch.nn.Module()
+        indexer.index_qk_proj = torch.nn.Linear(
+            2560, 640, bias=False, dtype=torch.bfloat16
+        )
+        for name in ("q_layernorm", "k_layernorm"):
+            norm = torch.nn.Module()
+            norm.weight = torch.nn.Parameter(torch.ones(128, dtype=torch.bfloat16))
+            norm.variance_epsilon = 1e-6
+            setattr(indexer, name, norm)
+        model = torch.nn.Sequential(indexer)
+        state = qsa_fused._prepare(indexer, torch.empty(1, dtype=torch.bfloat16))
+        return model, state
+
+    model, retained_state = make_model()
+    other, other_state = make_model()
+    weight_ref = weakref.ref(model[0].index_qk_proj.weight)
+    weight_ptr = retained_state["weight"].data_ptr()
+    qsa_fused._release_model_prepared_state(model)
+    qsa_fused._release_model_prepared_state(model)
+    assert id(model[0]) not in qsa_fused._PREPARED
+    assert qsa_fused._PREPARED[id(other[0])] is other_state
+    del model
+    gc.collect()
+    # An independent owner can still use the same prepared tensors.
+    assert weight_ref() is retained_state["weight"]
+    assert retained_state["weight"] is not None
+    assert retained_state["weight"].data_ptr() == weight_ptr
+    del retained_state
+    gc.collect()
+    assert weight_ref() is None
+    assert qsa_fused._prepare(other[0], torch.empty(1)) is other_state
+    qsa_fused._release_model_prepared_state(other)
 
 
 def test_ple_ngram_embedding_custom_op_uses_resident_weight(

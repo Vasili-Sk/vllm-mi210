@@ -2,6 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import gc
 import inspect
+from functools import partial
+from types import SimpleNamespace
 from unittest.mock import Mock
 from weakref import WeakKeyDictionary, ref
 
@@ -137,6 +139,137 @@ class _ReloadableAttentionLayer(
 
     def process_weights_after_loading(self, act_dtype: torch.dtype) -> None:
         self.post_load_called = True
+
+
+class _WrappedLoaderLayer(torch.nn.Module):
+    def __init__(self, loader_kind):
+        super().__init__()
+        self.weight = torch.nn.Parameter(torch.ones(2, 2), requires_grad=False)
+        base_loader = self.load_weight
+
+        def wrapped_loader(param, loaded_weight):
+            base_loader(param, loaded_weight)
+
+        self.weight.weight_loader = (
+            partial(base_loader) if loader_kind == "partial" else wrapped_loader
+        )
+
+    def load_weight(self, param, loaded_weight):
+        param.data.copy_(loaded_weight)
+
+
+@pytest.mark.parametrize("loader_kind", ["closure", "partial"])
+def test_release_reload_state_frees_only_its_model(loader_kind):
+    """Wrapped loaders must not keep a shut-down model's weights alive."""
+    model = torch.nn.Sequential(_WrappedLoaderLayer(loader_kind))
+    other = torch.nn.Sequential(_WrappedLoaderLayer(loader_kind))
+    record_metadata_for_reloading(model)
+    record_metadata_for_reloading(other)
+    model_ref, layer_ref, weight_ref = ref(model), ref(model[0]), ref(model[0].weight)
+    other_info = reload_layerwise.LAYERWISE_INFO[other[0]]
+    del model
+    gc.collect()
+    assert model_ref() is None
+    assert layer_ref() is not None
+    assert weight_ref() is not None
+
+    reload_layerwise.LOADING_LAYERS.add(layer_ref())
+    reload_layerwise.LOADING_LAYERS.add(other[0])
+    reload_layerwise._release_model_reload_state(layer_ref())
+    gc.collect()
+    assert layer_ref() is None
+    assert weight_ref() is None
+    assert reload_layerwise.LAYERWISE_INFO[other[0]] is other_info
+    assert other[0] in reload_layerwise.LOADING_LAYERS
+
+    # The other instance can still restore its parameters and use its loader.
+    restore_layer_on_meta(other[0], other_info)
+    materialize_layer(other[0], other_info)
+    other[0].weight.weight_loader(other[0].weight, torch.full((2, 2), 7.0))
+    assert torch.equal(other[0].weight, torch.full((2, 2), 7.0))
+    reload_layerwise._release_model_reload_state(other)
+    reload_layerwise._release_model_reload_state(other)
+    assert all(
+        layer not in reload_layerwise.LAYERWISE_INFO for layer in other.modules()
+    )
+    assert other[0] not in reload_layerwise.LOADING_LAYERS
+
+
+def test_runner_shutdown_releases_main_and_draft_reload_state(monkeypatch):
+    """The runner must release metadata before it drops either model."""
+    import vllm.v1.worker.gpu.model_runner as runner_module
+
+    monkeypatch.setattr(torch.accelerator, "synchronize", lambda: None)
+    monkeypatch.setattr(torch.accelerator, "empty_cache", lambda: None)
+    from vllm.v1.worker import workspace
+
+    monkeypatch.setattr(workspace, "reset_workspace_manager", lambda: None)
+    main = torch.nn.Sequential(_WrappedLoaderLayer("closure"))
+    draft = torch.nn.Sequential(_WrappedLoaderLayer("partial"))
+    record_metadata_for_reloading(main)
+    record_metadata_for_reloading(draft)
+    refs = [ref(layer) for model in (main, draft) for layer in model.modules()]
+    refs += [ref(main[0].weight), ref(draft[0].weight)]
+    runner = SimpleNamespace(model=main, speculator=SimpleNamespace(model=draft))
+    runner.vllm_config = SimpleNamespace(
+        cache_config=SimpleNamespace(num_gpu_blocks=16),
+        compilation_config=SimpleNamespace(static_forward_context={}),
+    )
+    del main, draft
+
+    runner_module.GPUModelRunner.shutdown(runner)
+    runner_module.GPUModelRunner.shutdown(runner)
+    gc.collect()
+    assert all(weak() is None for weak in refs)
+
+
+def test_runner_shutdown_releases_only_its_compile_hooks(monkeypatch):
+    from vllm.compilation.wrapper import TorchCompileWithNoGuardsWrapper
+    from vllm.config import CompilationMode, VllmConfig, set_current_vllm_config
+    from vllm.v1.worker import workspace
+    from vllm.v1.worker.gpu.model_runner import GPUModelRunner
+
+    class CompiledLayer(torch.nn.Module, TorchCompileWithNoGuardsWrapper):
+        def __init__(self):
+            torch.nn.Module.__init__(self)
+            self.weight = torch.nn.Parameter(torch.ones(4), requires_grad=False)
+            TorchCompileWithNoGuardsWrapper.__init__(self)
+
+        def forward(self, x):
+            return x * self.weight
+
+    monkeypatch.setenv("VLLM_USE_BYTECODE_HOOK", "1")
+    monkeypatch.setattr(torch.accelerator, "synchronize", lambda: None)
+    monkeypatch.setattr(torch.accelerator, "empty_cache", lambda: None)
+    monkeypatch.setattr(workspace, "reset_workspace_manager", lambda: None)
+    config = VllmConfig()
+    config.compilation_config.mode = CompilationMode.DYNAMO_TRACE_ONCE
+    config.compilation_config.backend = "eager"
+    with set_current_vllm_config(config):
+        model = torch.nn.Sequential(CompiledLayer())
+        other = torch.nn.Sequential(CompiledLayer())
+    layer_ref, weight_ref = ref(model[0]), ref(model[0].weight)
+    other_ref = ref(other[0])
+    runner = SimpleNamespace(model=model, vllm_config=config)
+    del model
+    try:
+        GPUModelRunner.shutdown(runner)
+        GPUModelRunner.shutdown(runner)
+        gc.collect()
+        assert layer_ref() is None
+        assert weight_ref() is None
+        del other
+        gc.collect()
+        # The second instance's bound hook must still own its layer.
+        assert other_ref() is not None
+    finally:
+        for weak in (layer_ref, other_ref):
+            wrapper = weak()
+            if wrapper is not None:
+                wrapper.cleanup()
+        del wrapper
+        gc.collect()
+    assert other_ref() is None
 
 
 def test_move_metatensors():

@@ -53,6 +53,13 @@ LAYERWISE_INFO: WeakKeyDictionary[torch.nn.Module, LayerReloadingInfo] = (
 LOADING_LAYERS: WeakSet[torch.nn.Module] = WeakSet()
 
 
+def _release_model_reload_state(model: torch.nn.Module) -> None:
+    """Release only this model's metadata, including wrapped loader references."""
+    for layer in model.modules():
+        LAYERWISE_INFO.pop(layer, None)
+        LOADING_LAYERS.discard(layer)
+
+
 def get_layerwise_info(layer: torch.nn.Module) -> LayerReloadingInfo:
     """
     Get information related to restoring and layerwise processing. If no previous
