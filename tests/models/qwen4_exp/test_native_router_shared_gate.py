@@ -122,12 +122,15 @@ def contract(monkeypatch):
         "get_device_properties",
         lambda _: SimpleNamespace(gcnArchName="gfx90a:sramecc+:xnack-"),
     )
-    # No GPU op runs. These attributes model a build with the new ops registered.
+    # Use a controlled namespace. Deleting a real Torch operator attribute can
+    # expose its lazy dispatcher lookup instead of making the operator absent.
     monkeypatch.setattr(
-        torch.ops._rocm_C, "qwen4_exp_router_shared_gate", Mock(), raising=False
-    )
-    monkeypatch.setattr(
-        torch.ops._rocm_C, "qwen4_exp_native_shared_scale", Mock(), raising=False
+        torch.ops,
+        "_rocm_C",
+        SimpleNamespace(
+            qwen4_exp_router_shared_gate=Mock(),
+            qwen4_exp_native_shared_scale=Mock(),
+        ),
     )
     producer = Mock(
         side_effect=lambda *_: torch.arange(513, dtype=torch.float32).reshape(1, 513)
@@ -321,6 +324,7 @@ def test_one_token_prefill_and_unknown_phase_keep_original_path(contract, phase_
         "aux_overlap",
         "wrong_arch",
         "missing_op",
+        "missing_scale_op",
         "autocast",
         "router_hook",
         "shared_hook",
@@ -426,8 +430,15 @@ def test_unsupported_contract_never_launches_native(contract, monkeypatch, case)
             "get_device_properties",
             lambda _: SimpleNamespace(gcnArchName="gfx1151"),
         )
-    elif case == "missing_op":
-        monkeypatch.delattr(torch.ops._rocm_C, "qwen4_exp_router_shared_gate")
+    elif case in ("missing_op", "missing_scale_op"):
+        missing = (
+            "qwen4_exp_router_shared_gate"
+            if case == "missing_op"
+            else "qwen4_exp_native_shared_scale"
+        )
+        assert hasattr(torch.ops._rocm_C, missing)
+        monkeypatch.delattr(torch.ops._rocm_C, missing)
+        assert not hasattr(torch.ops._rocm_C, missing)
     assert _select(runner, x, shared) is None
     producer.assert_not_called()
 
