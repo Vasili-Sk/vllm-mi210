@@ -516,6 +516,47 @@ def test_runner_consumes_local_scores_and_restores_original_path(
     assert contract[2].call_count == 1
 
 
+@pytest.mark.parametrize("hook_site", ["wrapper", "layer"])
+def test_shared_input_pre_hook_uses_original_gate(contract, hook_site):
+    runner = _runner()
+    layer = runner._shared_experts._layer
+
+    class Projection(nn.Module):
+        def forward(self, x):
+            return x, None
+
+    layer.gate_up_proj = Projection()
+    layer.act_fn = nn.Identity()
+    layer.down_proj = Projection()
+    layer.expert_gate.weight.data.fill_(1 / 2560)
+    wrapper = SharedExperts.__new__(SharedExperts)
+    nn.Module.__init__(wrapper)
+    wrapper._layer = layer
+    wrapper.enable_dbo = False
+    wrapper._output = [None, None]
+    wrapper._determine_shared_experts_order = lambda _: SharedExpertsOrder.NO_OVERLAP
+    runner._shared_experts = wrapper
+    x = _activation()
+    assert _select(runner, x) is not None
+    contract[2].reset_mock()
+
+    target = wrapper if hook_site == "wrapper" else layer
+
+    def double_input(module, args):
+        return (2 * args[0], *args[1:])
+
+    with target.register_forward_pre_hook(double_input):
+        assert _select(runner, x) is None
+        contract[2].assert_not_called()
+        with torch.inference_mode():
+            wrapper(x, SharedExpertsOrder.NO_OVERLAP)
+        output = wrapper.output.as_subclass(torch.Tensor)
+    # BF16 dot and sigmoid rounding on the doubled input give this exact value.
+    expected = torch.full((1, 2560), 1.7578125, dtype=torch.bfloat16)
+    torch.testing.assert_close(output, expected, rtol=0, atol=0)
+    assert wrapper._output == [None, None]
+
+
 def test_shared_wrapper_delivers_score_without_storing_it(contract):
     wrapper = SharedExperts.__new__(SharedExperts)
     nn.Module.__init__(wrapper)

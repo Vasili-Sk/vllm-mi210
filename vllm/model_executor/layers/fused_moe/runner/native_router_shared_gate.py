@@ -98,7 +98,12 @@ def try_native_router_shared_gate(
     from vllm.model_executor.models.qwen2_moe import Qwen2MoeMLP
 
     shared_layer = runner._shared_experts._layer
-    if type(shared_layer) is not Qwen2MoeMLP:
+    # These hooks run after selection and can change the scalar gate's input.
+    if (
+        type(shared_layer) is not Qwen2MoeMLP
+        or getattr(runner._shared_experts, "_forward_pre_hooks", None)
+        or shared_layer._forward_pre_hooks
+    ):
         return None
     shared_gate = shared_layer.expert_gate
     if shared_gate is None:
