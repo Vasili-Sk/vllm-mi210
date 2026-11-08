@@ -1509,7 +1509,8 @@ if(VLLM_GPU_LANG STREQUAL "HIP")
     set(VLLM_ROCM_HAS_QSA_FUSED ON)
     list(APPEND VLLM_ROCM_EXT_SRC
       "csrc/rocm/qwen4_exp/qsa_fused_project.cu"
-      "csrc/rocm/qwen4_exp/qsa_fused_key_norm.cu")
+      "csrc/rocm/qwen4_exp/qsa_fused_key_norm.cu"
+      "csrc/rocm/qwen4_exp/router_shared_gate.cu")
   endif()
 
   # skinny_gemms*.cu are built on gfx9/gfx11 ISA (MFMA, dot2/dot4, legacy

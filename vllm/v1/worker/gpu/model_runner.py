@@ -1845,6 +1845,9 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 slot_mapping=slot_mappings_by_layer,
                 skip_compiled=skip_compiled,
                 is_padding=input_batch.is_padding,
+                is_prefill=(
+                    batch_req_state.has_prefill if batch_req_state is not None else None
+                ),
             ):
                 self.kv_connector.pre_forward(scheduler_output)
                 if ubatch_state is not None:

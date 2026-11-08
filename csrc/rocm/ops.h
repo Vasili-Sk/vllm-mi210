@@ -25,14 +25,22 @@ void wvSplitKQ(const at::Tensor& in_a, const at::Tensor& in_b,
                const int64_t CuCount);
 
 #ifdef VLLM_ROCM_QSA_FUSED
-torch::Tensor qwen4_exp_qsa_project(
-    const torch::Tensor& weight, const torch::Tensor& activation,
-    const torch::Tensor& gamma, const torch::Tensor& position,
-    const torch::Tensor& cache);
+torch::Tensor qwen4_exp_router_shared_gate(torch::Tensor router,
+                                           torch::Tensor shared,
+                                           torch::Tensor activation);
+torch::Tensor qwen4_exp_native_shared_scale(torch::Tensor shared,
+                                            torch::Tensor gate);
 
-torch::Tensor qwen4_exp_qsa_normalize_key(
-    const torch::Tensor& input, const torch::Tensor& gamma,
-    const torch::Tensor& position, const torch::Tensor& cache);
+torch::Tensor qwen4_exp_qsa_project(const torch::Tensor& weight,
+                                    const torch::Tensor& activation,
+                                    const torch::Tensor& gamma,
+                                    const torch::Tensor& position,
+                                    const torch::Tensor& cache);
+
+torch::Tensor qwen4_exp_qsa_normalize_key(const torch::Tensor& input,
+                                          const torch::Tensor& gamma,
+                                          const torch::Tensor& position,
+                                          const torch::Tensor& cache);
 #endif
 
 torch::Tensor gptq_gemm_rdna3(torch::Tensor a, torch::Tensor b_q_weight,

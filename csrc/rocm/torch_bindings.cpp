@@ -54,10 +54,19 @@ TORCH_LIBRARY_EXPAND(TORCH_EXTENSION_NAME, rocm_ops) {
 
 #ifdef VLLM_ROCM_QSA_FUSED
   rocm_ops.def(
+      "qwen4_exp_router_shared_gate(Tensor router, Tensor shared, "
+      "Tensor activation) -> Tensor");
+  rocm_ops.impl("qwen4_exp_router_shared_gate", torch::kCUDA,
+                &qwen4_exp_router_shared_gate);
+  rocm_ops.def(
+      "qwen4_exp_native_shared_scale(Tensor shared, Tensor gate) -> Tensor");
+  rocm_ops.impl("qwen4_exp_native_shared_scale", torch::kCUDA,
+                &qwen4_exp_native_shared_scale);
+
+  rocm_ops.def(
       "qwen4_exp_qsa_project(Tensor weight, Tensor activation, Tensor gamma, "
       "Tensor position, Tensor cache) -> Tensor");
-  rocm_ops.impl("qwen4_exp_qsa_project", torch::kCUDA,
-                &qwen4_exp_qsa_project);
+  rocm_ops.impl("qwen4_exp_qsa_project", torch::kCUDA, &qwen4_exp_qsa_project);
 
   rocm_ops.def(
       "qwen4_exp_qsa_normalize_key(Tensor input, Tensor gamma, "

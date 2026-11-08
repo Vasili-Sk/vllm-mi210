@@ -2217,6 +2217,32 @@ def wvSplitK(
     return torch.ops._rocm_C.wvSplitK(a, b, bias, cu_count)
 
 
+def qwen4_exp_router_shared_gate(
+    router: torch.Tensor, shared: torch.Tensor, activation: torch.Tensor
+) -> torch.Tensor:
+    return torch.ops._rocm_C.qwen4_exp_router_shared_gate(router, shared, activation)
+
+
+def qwen4_exp_native_shared_scale(
+    shared: torch.Tensor, gate: torch.Tensor
+) -> torch.Tensor:
+    return torch.ops._rocm_C.qwen4_exp_native_shared_scale(shared, gate)
+
+
+if hasattr(torch.ops._rocm_C, "qwen4_exp_router_shared_gate"):
+
+    @register_fake("_rocm_C::qwen4_exp_router_shared_gate")
+    def _qwen4_exp_router_shared_gate_fake(router, shared, activation):
+        return activation.new_empty((1, 513), dtype=torch.float32)
+
+
+if hasattr(torch.ops._rocm_C, "qwen4_exp_native_shared_scale"):
+
+    @register_fake("_rocm_C::qwen4_exp_native_shared_scale")
+    def _qwen4_exp_native_shared_scale_fake(shared, gate):
+        return torch.empty_like(shared)
+
+
 def qwen4_exp_qsa_project(
     weight: torch.Tensor,
     activation: torch.Tensor,
@@ -2235,9 +2261,7 @@ def qwen4_exp_qsa_normalize_key(
     position: torch.Tensor,
     cache: torch.Tensor,
 ) -> torch.Tensor:
-    return torch.ops._rocm_C.qwen4_exp_qsa_normalize_key(
-        value, gamma, position, cache
-    )
+    return torch.ops._rocm_C.qwen4_exp_qsa_normalize_key(value, gamma, position, cache)
 
 
 if hasattr(torch.ops, "_rocm_C") and hasattr(

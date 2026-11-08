@@ -173,6 +173,7 @@ class SharedExperts(torch.nn.Module):
         self,
         shared_experts_input: torch.Tensor,
         order: SharedExpertsOrder,
+        native_shared_gate: torch.Tensor | None = None,
     ):
         experts_order = self._determine_shared_experts_order(shared_experts_input)
 
@@ -181,6 +182,11 @@ class SharedExperts(torch.nn.Module):
 
         assert self._output[self._output_idx] is None
 
-        self._output[self._output_idx] = self._layer(shared_experts_input)
+        if native_shared_gate is None:
+            self._output[self._output_idx] = self._layer(shared_experts_input)
+        else:
+            self._output[self._output_idx] = self._layer(
+                shared_experts_input, native_shared_gate=native_shared_gate
+            )
 
         assert self._output[self._output_idx] is not None

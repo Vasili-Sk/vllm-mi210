@@ -109,12 +109,16 @@ class Qwen2MoeMLP(nn.Module):
         self.act_fn = SiluAndMul()
         self.expert_gate = expert_gate
 
-    def forward(self, x):
+    def forward(self, x, *, native_shared_gate: torch.Tensor | None = None):
         gate_up, _ = self.gate_up_proj(x)
         out = self.act_fn(gate_up)
         out, _ = self.down_proj(out)
 
-        if self.expert_gate is not None:
+        if native_shared_gate is not None:
+            from vllm import _custom_ops as ops
+
+            out = ops.qwen4_exp_native_shared_scale(out, native_shared_gate)
+        elif self.expert_gate is not None:
             out = F.sigmoid(self.expert_gate(x)[0]) * out
 
         return out
