@@ -516,8 +516,7 @@ def test_runner_consumes_local_scores_and_restores_original_path(
     assert contract[2].call_count == 1
 
 
-@pytest.mark.parametrize("hook_site", ["wrapper", "layer"])
-def test_shared_input_pre_hook_uses_original_gate(contract, hook_site):
+def _runner_with_shared_projections():
     runner = _runner()
     layer = runner._shared_experts._layer
 
@@ -536,6 +535,14 @@ def test_shared_input_pre_hook_uses_original_gate(contract, hook_site):
     wrapper._output = [None, None]
     wrapper._determine_shared_experts_order = lambda _: SharedExpertsOrder.NO_OVERLAP
     runner._shared_experts = wrapper
+    return runner
+
+
+@pytest.mark.parametrize("hook_site", ["wrapper", "layer"])
+def test_shared_input_pre_hook_uses_original_gate(contract, hook_site):
+    runner = _runner_with_shared_projections()
+    wrapper = runner._shared_experts
+    layer = wrapper._layer
     x = _activation()
     assert _select(runner, x) is not None
     contract[2].reset_mock()
@@ -555,6 +562,59 @@ def test_shared_input_pre_hook_uses_original_gate(contract, hook_site):
     expected = torch.full((1, 2560), 1.7578125, dtype=torch.bfloat16)
     torch.testing.assert_close(output, expected, rtol=0, atol=0)
     assert wrapper._output == [None, None]
+
+
+@pytest.mark.parametrize("hook_site", ["gate_up_proj", "act_fn", "down_proj"])
+@pytest.mark.parametrize("hook_kind", ["pre", "post"])
+def test_shared_descendant_input_mutation_uses_original_gate(
+    contract, hook_site, hook_kind
+):
+    runner = _runner_with_shared_projections()
+    wrapper = runner._shared_experts
+    target = getattr(wrapper._layer, hook_site)
+    x = _activation()
+    assert _select(runner, x) is not None
+    contract[2].reset_mock()
+
+    def mutate_input(module, args, output=None):
+        args[0].mul_(2)
+
+    register = (
+        target.register_forward_pre_hook
+        if hook_kind == "pre"
+        else target.register_forward_hook
+    )
+    with register(mutate_input):
+        assert _select(runner, x) is None
+        contract[2].assert_not_called()
+        with torch.inference_mode():
+            wrapper(x, SharedExpertsOrder.NO_OVERLAP)
+        output = wrapper.output.as_subclass(torch.Tensor)
+    expected = torch.full((1, 2560), 1.7578125, dtype=torch.bfloat16)
+    torch.testing.assert_close(output, expected, rtol=0, atol=0)
+    torch.testing.assert_close(
+        x.as_subclass(torch.Tensor), torch.full_like(expected, 2)
+    )
+    assert wrapper._output == [None, None]
+    assert _select(runner, _activation()) is not None
+
+
+@pytest.mark.parametrize("hook_site", ["gate_up_proj", "act_fn", "down_proj"])
+@pytest.mark.parametrize("hook_kind", ["pre", "post"])
+def test_shared_descendant_backward_hook_uses_original_path(
+    contract, hook_site, hook_kind
+):
+    runner = _runner_with_shared_projections()
+    target = getattr(runner._shared_experts._layer, hook_site)
+    register = (
+        target.register_full_backward_pre_hook
+        if hook_kind == "pre"
+        else target.register_full_backward_hook
+    )
+    with register(lambda *_: None):
+        assert _select(runner, _activation()) is None
+        contract[2].assert_not_called()
+    assert _select(runner, _activation()) is not None
 
 
 def test_shared_wrapper_delivers_score_without_storing_it(contract):

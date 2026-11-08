@@ -49,7 +49,11 @@ Only single-rank execution with non-overlapped shared experts is supported.
 The router and shared experts must read the same activation address.
 Both gate modules must be bias-free unquantized `ReplicatedLinear` modules.
 The shared layer must be `Qwen2MoeMLP`, including its Qwen3Next alias.
-Local gate hooks and global module hooks use the original path.
+Local router-gate hooks and global module hooks use the original path.
+The shared wrapper and every module in its subtree must have no local hooks.
+A shared child hook can change the input before the original scalar gate reads it.
+The original path preserves these hooks and computes the gate after that change.
+Adding or removing hooks on a captured graph requires a new capture.
 
 DBO, EPLB, LoRA, speculative decoding, sequence parallelism, input/output
 transforms, batch-invariant mode, autocast, and selected non-auto linear

@@ -26,6 +26,18 @@ def _input_supported(
     )
 
 
+def _has_local_hooks(module: torch.nn.Module) -> bool:
+    return any(
+        getattr(module, name, None)
+        for name in (
+            "_forward_hooks",
+            "_forward_pre_hooks",
+            "_backward_hooks",
+            "_backward_pre_hooks",
+        )
+    )
+
+
 def try_native_router_shared_gate(
     runner,
     hidden_states: torch.Tensor,
@@ -98,11 +110,12 @@ def try_native_router_shared_gate(
     from vllm.model_executor.models.qwen2_moe import Qwen2MoeMLP
 
     shared_layer = runner._shared_experts._layer
-    # These hooks run after selection and can change the scalar gate's input.
-    if (
-        type(shared_layer) is not Qwen2MoeMLP
-        or getattr(runner._shared_experts, "_forward_pre_hooks", None)
-        or shared_layer._forward_pre_hooks
+    if type(shared_layer) is not Qwen2MoeMLP:
+        return None
+    # A descendant hook can mutate the aliased input before the original gate.
+    # Hoist the scalar only when the complete shared computation has no hooks.
+    if _has_local_hooks(runner._shared_experts) or any(
+        _has_local_hooks(module) for module in shared_layer.modules()
     ):
         return None
     shared_gate = shared_layer.expert_gate
@@ -113,9 +126,7 @@ def try_native_router_shared_gate(
             type(gate) is not ReplicatedLinear
             or type(gate.quant_method) is not UnquantizedLinearMethod
             or gate.bias is not None
-            or gate._forward_hooks
-            or gate._forward_pre_hooks
-            or gate._backward_hooks
+            or _has_local_hooks(gate)
             or not _input_supported(gate.weight, shape, hidden_states.device)
         ):
             return None
