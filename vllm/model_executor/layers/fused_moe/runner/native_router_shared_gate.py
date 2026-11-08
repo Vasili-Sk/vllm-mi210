@@ -5,7 +5,6 @@
 import torch
 
 import vllm.envs as envs
-from vllm.config import get_current_vllm_config
 from vllm.config.compilation import CUDAGraphMode
 from vllm.forward_context import get_forward_context, is_forward_context_available
 from vllm.model_executor.layers.fused_moe.runner.shared_experts import (
@@ -41,12 +40,20 @@ def try_native_router_shared_gate(
         or torch.is_autocast_enabled("cuda")
     ):
         return None
+    if not is_forward_context_available():
+        return None
+    context = get_forward_context()
+    if context.is_prefill is not False or context.vllm_config is None:
+        return None
+    config = context.vllm_config
+    global_hooks = torch.nn.modules.module
     if (
-        not is_forward_context_available()
-        or get_forward_context().is_prefill is not False
+        global_hooks._global_forward_hooks
+        or global_hooks._global_forward_pre_hooks
+        or global_hooks._global_backward_hooks
+        or global_hooks._global_backward_pre_hooks
     ):
         return None
-    config = get_current_vllm_config()
     if (
         envs.VLLM_BATCH_INVARIANT
         or config.kernel_config.linear_backend != "auto"

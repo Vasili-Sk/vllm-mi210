@@ -190,6 +190,9 @@ class ForwardContext:
     # None means that the caller does not identify the prefill/decode phase.
     is_prefill: bool | None = None
 
+    # Active execution config; no ambient construction context is required.
+    vllm_config: VllmConfig | None = None
+
     def __post_init__(self):
         assert self.cudagraph_runtime_mode.is_valid_runtime_mode(), (
             f"Invalid cudagraph runtime mode: {self.cudagraph_runtime_mode}"
@@ -243,6 +246,7 @@ def create_forward_context(
         additional_kwargs=additional_kwargs or {},
         is_padding=is_padding,
         is_prefill=is_prefill,
+        vllm_config=vllm_config,
     )
 
 

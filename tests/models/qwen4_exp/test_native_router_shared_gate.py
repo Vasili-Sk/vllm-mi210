@@ -13,6 +13,8 @@ import torch
 from torch import nn
 
 from vllm import _custom_ops as ops
+from vllm import forward_context as execution_context
+from vllm.config import get_current_vllm_config_or_none
 from vllm.config.compilation import CUDAGraphMode
 from vllm.forward_context import create_forward_context
 from vllm.model_executor.layers.fused_moe.runner import (
@@ -25,6 +27,11 @@ from vllm.model_executor.layers.fused_moe.runner.shared_experts import (
 )
 from vllm.model_executor.layers.linear import ReplicatedLinear, UnquantizedLinearMethod
 from vllm.model_executor.models.qwen2_moe import Qwen2MoeMLP
+from vllm.v1.worker.gpu.cudagraph_utils import (
+    BatchExecutionDescriptor,
+    _is_compatible,
+    _is_single_token_decode_capture,
+)
 
 
 class CudaMetadataTensor(torch.Tensor):
@@ -96,9 +103,13 @@ def contract(monkeypatch):
         lora_config=None,
         speculative_config=None,
         parallel_config=SimpleNamespace(pipeline_parallel_size=1, enable_eplb=False),
-        compilation_config=SimpleNamespace(cudagraph_mode=CUDAGraphMode.NONE),
+        compilation_config=SimpleNamespace(
+            cudagraph_mode=CUDAGraphMode.NONE,
+            fast_moe_cold_start=False,
+            static_forward_context={},
+        ),
     )
-    phase = SimpleNamespace(is_prefill=False)
+    phase = SimpleNamespace(is_prefill=False, vllm_config=config)
     monkeypatch.setattr(native.envs, "VLLM_ROCM_NATIVE_ROUTER_SHARED_GATE", True)
     monkeypatch.setattr(native.envs, "VLLM_BATCH_INVARIANT", False)
     monkeypatch.setattr(
@@ -106,7 +117,6 @@ def contract(monkeypatch):
     )
     monkeypatch.setattr(native, "is_forward_context_available", lambda: True)
     monkeypatch.setattr(native, "get_forward_context", lambda: phase)
-    monkeypatch.setattr(native, "get_current_vllm_config", lambda: config)
     monkeypatch.setattr(
         torch.cuda,
         "get_device_properties",
@@ -142,6 +152,115 @@ def test_forward_context_preserves_explicit_phase(is_prefill):
     )
     context = create_forward_context(None, config, is_prefill=is_prefill)
     assert context.is_prefill is is_prefill
+    assert context.vllm_config is config
+
+
+def test_real_forward_context_works_without_ambient_config(contract, monkeypatch):
+    config, _, producer = contract
+    assert get_current_vllm_config_or_none() is None
+    context = create_forward_context(None, config, is_prefill=False)
+    monkeypatch.setattr(
+        native, "get_forward_context", execution_context.get_forward_context
+    )
+    monkeypatch.setattr(
+        native,
+        "is_forward_context_available",
+        execution_context.is_forward_context_available,
+    )
+    with execution_context.override_forward_context(context):
+        scores = _select(_runner(), _activation())
+    assert scores is not None and scores[0].dtype == torch.float32
+    producer.assert_called_once()
+
+
+def test_missing_execution_config_uses_original_path(contract):
+    _, phase, producer = contract
+    phase.vllm_config = None
+    assert _select(_runner(), _activation()) is None
+    producer.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "mode,uniform,max_query,decode_len,expected",
+    [
+        (CUDAGraphMode.FULL, 1, None, 1, True),
+        (CUDAGraphMode.FULL, 1, 1, 1, True),
+        (CUDAGraphMode.FULL, None, 1, 1, False),
+        (CUDAGraphMode.FULL, 2, None, 1, False),
+        (CUDAGraphMode.FULL, 1, None, 4, False),
+        (CUDAGraphMode.PIECEWISE, 1, None, 1, False),
+        (CUDAGraphMode.NONE, 1, None, 1, False),
+    ],
+)
+def test_real_capture_descriptor_recognizes_only_uniform_decode(
+    mode, uniform, max_query, decode_len, expected
+):
+    descriptor = BatchExecutionDescriptor(
+        cg_mode=mode,
+        num_tokens=1,
+        num_reqs=1,
+        uniform_token_count=uniform,
+        max_query_len=max_query,
+    )
+    assert _is_single_token_decode_capture(descriptor, decode_len) is expected
+
+
+def test_uniform_decode_graph_rejects_one_token_prefill():
+    descriptor = BatchExecutionDescriptor(
+        cg_mode=CUDAGraphMode.FULL,
+        num_tokens=1,
+        num_reqs=1,
+        uniform_token_count=1,
+    )
+    assert _is_compatible(descriptor, 1, 1, 1, 0, 1, 1)
+    assert not _is_compatible(descriptor, 1, 1, None, 0, 1, 1)
+
+
+@pytest.mark.parametrize(
+    "register",
+    [
+        nn.modules.module.register_module_forward_hook,
+        nn.modules.module.register_module_forward_pre_hook,
+        nn.modules.module.register_module_full_backward_hook,
+        nn.modules.module.register_module_full_backward_pre_hook,
+    ],
+)
+def test_global_module_hook_selects_original_path(contract, register):
+    runner, x = _runner(), _activation()
+    with register(lambda *_: None):
+        assert _select(runner, x) is None
+    contract[2].assert_not_called()
+    assert _select(runner, x) is not None
+
+
+@pytest.mark.parametrize("pre_hook", [False, True])
+def test_global_hook_output_changes_remain_effective(contract, pre_hook):
+    runner, x = _runner(), _activation()
+    calls = []
+    with torch.inference_mode():
+        expected = runner.gate(x)[0]
+
+    def pre(module, args):
+        if module is runner.gate:
+            calls.append(module)
+            return (args[0] * 2,)
+
+    def post(module, args, output):
+        if module is runner.gate:
+            calls.append(module)
+            return output[0] + 32, output[1]
+
+    register = (
+        nn.modules.module.register_module_forward_pre_hook
+        if pre_hook
+        else nn.modules.module.register_module_forward_hook
+    )
+    with register(pre if pre_hook else post), torch.inference_mode():
+        assert _select(runner, x) is None
+        actual = runner.gate(x)[0]
+    torch.testing.assert_close(actual, expected * 2 if pre_hook else expected + 32)
+    assert len(calls) == 1
+    contract[2].assert_not_called()
 
 
 def test_supported_call_keeps_router_and_scalar_fp32(contract):

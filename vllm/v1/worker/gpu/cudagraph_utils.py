@@ -72,6 +72,15 @@ class BatchExecutionDescriptor:
     num_ubatches: int = 1
 
 
+def _is_single_token_decode_capture(
+    desc: BatchExecutionDescriptor, decode_query_len: int
+) -> bool:
+    return (
+        desc.cg_mode == CUDAGraphMode.FULL
+        and desc.uniform_token_count == decode_query_len == 1
+    )
+
+
 def make_cudagraph_stats(
     batch_desc: BatchExecutionDescriptor, num_tokens: int
 ) -> CUDAGraphStat:
@@ -613,7 +622,7 @@ class ModelCudaGraphManager(CudaGraphManager):
                     is_padding=input_buffers.is_padding[:num_tokens],
                     is_prefill=(
                         False
-                        if desc.max_query_len == self.decode_query_len == 1
+                        if _is_single_token_decode_capture(desc, self.decode_query_len)
                         else None
                     ),
                 ):

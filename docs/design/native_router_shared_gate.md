@@ -38,13 +38,18 @@ Replacing captured weight storage requires graph recapture.
 ## Selection limits
 
 Selection requires an explicit decode phase from model runner V2.
-One-token prefill and an unknown phase use the original path.
+The active forward context supplies the execution configuration.
+No ambient construction-time configuration is required.
+One-token prefill, unknown phase and missing execution configuration use the
+original path.
+Uniform one-token decode capture uses its uniform-token descriptor.
+It does not require an optional maximum-query-length field.
 Supported graph configurations are eager and `FULL_DECODE_ONLY`.
 Only single-rank execution with non-overlapped shared experts is supported.
 The router and shared experts must read the same activation address.
 Both gate modules must be bias-free unquantized `ReplicatedLinear` modules.
 The shared layer must be `Qwen2MoeMLP`, including its Qwen3Next alias.
-Hooked gate modules use the original path.
+Local gate hooks and global module hooks use the original path.
 
 DBO, EPLB, LoRA, speculative decoding, sequence parallelism, input/output
 transforms, batch-invariant mode, autocast, and selected non-auto linear
