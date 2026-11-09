@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Default-off M1 router/shared gate with call-local FP32 results."""
+"""Guarded M1 router/shared gate with call-local FP32 results."""
 
 import torch
 

@@ -151,7 +151,7 @@ if TYPE_CHECKING:
     VLLM_ROCM_USE_AITER_TRITON_GEMM: bool = True
     VLLM_ROCM_USE_SKINNY_GEMM: bool = True
     VLLM_ROCM_QSA_FUSED: bool = True
-    VLLM_ROCM_NATIVE_ROUTER_SHARED_GATE: bool = False
+    VLLM_ROCM_NATIVE_ROUTER_SHARED_GATE: bool = True
     VLLM_ROCM_FP8_PADDING: bool = True
     VLLM_ROCM_MOE_PADDING: bool = True
     VLLM_ROCM_SHUFFLE_KV_CACHE_LAYOUT: bool = False
@@ -1375,9 +1375,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
         ).lower()
         in ("true", "1")
     ),
-    # Experimental native FP32 router/shared scores. Requires graph recapture.
+    # Guarded native FP32 router/shared scores. Set 0 for the original path.
     "VLLM_ROCM_NATIVE_ROUTER_SHARED_GATE": lambda: bool(
-        int(os.getenv("VLLM_ROCM_NATIVE_ROUTER_SHARED_GATE", "0"))
+        int(os.getenv("VLLM_ROCM_NATIVE_ROUTER_SHARED_GATE", "1"))
     ),
     # Pad the fp8 weights to 256 bytes for ROCm
     "VLLM_ROCM_FP8_PADDING": lambda: bool(int(os.getenv("VLLM_ROCM_FP8_PADDING", "1"))),

@@ -96,6 +96,16 @@ def _runner():
     )
 
 
+@pytest.mark.parametrize("value,expected", [(None, True), ("0", False), ("1", True)])
+def test_native_router_shared_gate_default_and_override(monkeypatch, value, expected):
+    name = "VLLM_ROCM_NATIVE_ROUTER_SHARED_GATE"
+    if value is None:
+        monkeypatch.delenv(name, raising=False)
+    else:
+        monkeypatch.setenv(name, value)
+    assert native.envs.environment_variables[name]() is expected
+
+
 @pytest.fixture
 def contract(monkeypatch):
     config = SimpleNamespace(

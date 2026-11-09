@@ -1,16 +1,20 @@
-# Private native router/shared gate
+# Native router/shared gate
 
 ## Status
 
-This feature is experimental and default-off.
-It is not approved for production.
-The current main source is the integration base.
+This integration is enabled by default in this CDNA2 fork.
+The tensor, execution and hook guards below still apply.
 The implementation does not replace functions at run time.
 
-Set `VLLM_ROCM_NATIVE_ROUTER_SHARED_GATE=1` to request the candidate.
+Set `VLLM_ROCM_NATIVE_ROUTER_SHARED_GATE=0` to use the original path.
+Set it to `1` to restore guarded native selection.
 A missing native op causes selection to use the original path.
 Change this flag only before graph capture.
 Captured graphs require a new capture to change the selected path.
+
+The operator approved a launch-supply exception for the reviewed scaling helper.
+It covers the 2560-element helper with grid 10 and block 256 only.
+It does not change the general launch-supply rule or approve other kernels.
 
 ## Tensor contract
 
