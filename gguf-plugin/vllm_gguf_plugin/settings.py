@@ -190,10 +190,10 @@ def iq4_nl_w2_prefill_mfma() -> bool:
     return _PREFILL_SETTINGS.iq4_nl_w2
 
 
-# Kill switch for the Q8_0 shared-expert gate fusion. Default off: the promoted
-# fusion is reachable only by an explicit value, and 0 keeps the current
-# two-launch shared-expert path reachable.
-_Q80_GATE_FUSION = boolean_setting("VLLM_GGUF_Q80_GATE_FUSION", False)
+# The Q8_0 shared-expert gate fusion is on by default: the promoted arm is
+# bit-exact at the op level, graph-safe, and removes one launch per decode step on
+# the served Q8_0 shared-expert layer. Set 0 for the two-launch shared-expert path.
+_Q80_GATE_FUSION = boolean_setting("VLLM_GGUF_Q80_GATE_FUSION", True)
 
 
 def q80_gate_fusion() -> bool:
