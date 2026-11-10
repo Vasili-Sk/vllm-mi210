@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Validated runtime settings for the GGUF plugin."""
 
 from __future__ import annotations
@@ -13,10 +14,16 @@ def boolean_setting(
     """Read one Boolean setting and reject an invalid value."""
 
     default_value = "1" if default else "0"
-    raw = os.environ.get(
-        name,
-        os.environ.get(legacy_name, default_value) if legacy_name else default_value,
-    ).strip().lower()
+    raw = (
+        os.environ.get(
+            name,
+            os.environ.get(legacy_name, default_value)
+            if legacy_name
+            else default_value,
+        )
+        .strip()
+        .lower()
+    )
     if raw in {"1", "true"}:
         return True
     if raw in {"0", "false"}:
@@ -65,7 +72,7 @@ class Q2PackedKernelSettings:
         block_k_blocks: int,
         num_warps: int,
         num_stages: int,
-    ) -> "Q2PackedKernelSettings":
+    ) -> Q2PackedKernelSettings:
         return cls(
             block_n=integer_setting(
                 "VLLM_GGUF_MOE_Q2_PACK_N",
@@ -181,3 +188,13 @@ def q2_0_w2_packed() -> bool:
 
 def iq4_nl_w2_prefill_mfma() -> bool:
     return _PREFILL_SETTINGS.iq4_nl_w2
+
+
+# Kill switch for the Q8_0 shared-expert gate fusion. Default off: the promoted
+# fusion is reachable only by an explicit value, and 0 keeps the current
+# two-launch shared-expert path reachable.
+_Q80_GATE_FUSION = boolean_setting("VLLM_GGUF_Q80_GATE_FUSION", False)
+
+
+def q80_gate_fusion() -> bool:
+    return _Q80_GATE_FUSION

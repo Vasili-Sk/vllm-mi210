@@ -4,6 +4,7 @@
 import gguf
 import torch
 from gguf import GGMLQuantizationType as WeightType
+from vllm.logger import init_logger
 from vllm.model_executor.layers.linear import (
     LinearMethodBase,
     register_weight_loader_v2_supported_method,
@@ -11,7 +12,7 @@ from vllm.model_executor.layers.linear import (
 from vllm.model_executor.utils import set_weight_attrs
 from vllm.utils.torch_utils import direct_register_custom_op
 
-from .. import iq4nl, ops
+from .. import iq4nl, ops, q80gf
 from .layout import GGUFLinearLayout
 from .params import (
     GGUFUninitializedWeightParameter,
@@ -30,6 +31,8 @@ from .utils import (
     MMVQ_QUANT_TYPES,
     UNQUANTIZED_TYPES,
 )
+
+_logger = init_logger(__name__)
 
 
 def _fused_mul_mat_gguf(
@@ -161,6 +164,36 @@ class GGUFLinearMethod(LinearMethodBase):
             )
         self._create_padded_weight_param(layer)
         iq4nl.prepare(layer.weight, layer.weight_type.weight_type)
+        q80gf.prepare(layer.weight, layer.weight_type.weight_type)
+
+    def shared_expert_gate_fused(self, layer, activation, native_shared_gate):
+        """Return the fused shared-expert output, or None to keep the current path.
+
+        The promoted Q8_0 object applies the shared-expert gate inside its own
+        fp32 accumulator, so the separate ``shared_scale_native`` launch is not
+        issued. Every condition that the fused body was verified under is
+        checked here, and the caller falls back on any None.
+        """
+        if not q80gf.enabled():
+            return q80gf.note_rejection(
+                "Q8_0 gate fusion flag off, native kernels off, or "
+                "implementation unavailable"
+            )
+        if self.layout is not None:
+            return q80gf.note_rejection("layer uses a GGUF layout")
+        if getattr(layer, "bias", None) is not None:
+            return q80gf.note_rejection("layer has a bias")
+        if getattr(layer, "reduce_results", True):
+            return q80gf.note_rejection("layer reduces results")
+        if getattr(layer, "tp_size", 1) != 1:
+            return q80gf.note_rejection(
+                f"layer tensor parallel size {layer.tp_size} != 1"
+            )
+        if layer.weight_type.weight_type != q80gf.Q8_0:
+            return q80gf.note_rejection(
+                f"layer weight type {layer.weight_type.weight_type} is not Q8_0"
+            )
+        return q80gf.down_proj_gate(layer.weight, activation, native_shared_gate)
 
     def _materialize_gguf_parameters(self, layer: torch.nn.Module) -> None:
         self._materialize_weight(layer)

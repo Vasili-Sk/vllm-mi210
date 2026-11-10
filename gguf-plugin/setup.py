@@ -25,14 +25,14 @@ def _should_build_extension() -> bool:
     return not any(command in packaging_commands for command in sys.argv[1:])
 
 
-def _load_iq4nl_build():
-    """Load the source-tree build helper without relying on backend sys.path."""
-    if module := sys.modules.get("iq4nl_build"):
+def _load_build_helper(name: str):
+    """Load a source-tree build helper without relying on backend sys.path."""
+    if module := sys.modules.get(name):
         return module
-    path = pathlib.Path(__file__).with_name("iq4nl_build.py")
-    spec = importlib.util.spec_from_file_location("iq4nl_build", path)
+    path = pathlib.Path(__file__).with_name(f"{name}.py")
+    spec = importlib.util.spec_from_file_location(name, path)
     if spec is None or spec.loader is None:
-        raise RuntimeError(f"cannot load IQ4_NL build helper from {path}")
+        raise RuntimeError(f"cannot load {name} build helper from {path}")
     module = importlib.util.module_from_spec(spec)
     sys.modules[spec.name] = module
     try:
@@ -73,11 +73,19 @@ if _should_build_extension():
                 for extension in self.extensions:
                     if extension.name == "vllm_gguf_plugin._C_iq4nl":
                         extension.include_dirs.append(str(generated))
+                q80gf_generated = q80gf_build.build_object(
+                    pathlib.Path(self.build_temp).resolve() / "q80gf",
+                    rocm_root=cpp_extension.ROCM_HOME,
+                )
+                for extension in self.extensions:
+                    if extension.name == "vllm_gguf_plugin._C_q80gf":
+                        extension.include_dirs.append(str(q80gf_generated))
             super().build_extensions()
 
     iq4nl_extensions = []
     if is_rocm:
-        iq4nl_build = _load_iq4nl_build()
+        iq4nl_build = _load_build_helper("iq4nl_build")
+        q80gf_build = _load_build_helper("q80gf_build")
 
         # CUDAExtension and the strict device build must use the same root.
         cpp_extension.ROCM_HOME = str(
@@ -88,6 +96,14 @@ if _should_build_extension():
             CUDAExtension(
                 name="vllm_gguf_plugin._C_iq4nl",
                 sources=["vllm_gguf_plugin/csrc/iq4nl_host.cpp"],
+                py_limited_api=True,
+                extra_compile_args={"cxx": ["-O3", "-std=c++17", "-DUSE_CUDA"]},
+            )
+        )
+        iq4nl_extensions.append(
+            CUDAExtension(
+                name="vllm_gguf_plugin._C_q80gf",
+                sources=["vllm_gguf_plugin/csrc/q80gf_host.cpp"],
                 py_limited_api=True,
                 extra_compile_args={"cxx": ["-O3", "-std=c++17", "-DUSE_CUDA"]},
             )

@@ -70,6 +70,24 @@ from .utils import (
 logger = init_logger(__name__)
 
 
+def _shared_expert_gate_fused(down_proj, activation, native_shared_gate):
+    """Ask the weight method for a gate-fused shared-expert down projection.
+
+    Only a quant method that implements ``shared_expert_gate_fused`` can answer.
+    Every other method, and every unverified contract, returns None so the
+    caller keeps the current down projection plus shared-scale launches. The
+    producer of ``native_shared_gate`` already guarantees the decode-phase,
+    single-rank, hook-free, non-overlapped and shape conditions that the fused
+    consumer also requires, and it hands over the (1,1) FP32 view of element 512
+    of the (1,513) score buffer that the fused body indexes from the base.
+    """
+    quant_method = getattr(down_proj, "quant_method", None)
+    fused = getattr(quant_method, "shared_expert_gate_fused", None)
+    if fused is None:
+        return None
+    return fused(down_proj, activation, native_shared_gate)
+
+
 class Qwen2MoeMLP(nn.Module):
     def __init__(
         self,
@@ -111,15 +129,23 @@ class Qwen2MoeMLP(nn.Module):
 
     def forward(self, x, *, native_shared_gate: torch.Tensor | None = None):
         gate_up, _ = self.gate_up_proj(x)
-        out = self.act_fn(gate_up)
-        out, _ = self.down_proj(out)
+        act = self.act_fn(gate_up)
 
+        out = None
         if native_shared_gate is not None:
-            from vllm import _custom_ops as ops
+            # One launch: the shared down projection applies the gate in its own
+            # epilogue, so the separate shared-scale launch is not issued.
+            out = _shared_expert_gate_fused(self.down_proj, act, native_shared_gate)
 
-            out = ops.qwen4_exp_native_shared_scale(out, native_shared_gate)
-        elif self.expert_gate is not None:
-            out = F.sigmoid(self.expert_gate(x)[0]) * out
+        if out is None:
+            out, _ = self.down_proj(act)
+
+            if native_shared_gate is not None:
+                from vllm import _custom_ops as ops
+
+                out = ops.qwen4_exp_native_shared_scale(out, native_shared_gate)
+            elif self.expert_gate is not None:
+                out = F.sigmoid(self.expert_gate(x)[0]) * out
 
         return out
 
