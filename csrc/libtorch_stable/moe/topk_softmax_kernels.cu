@@ -786,6 +786,30 @@ __device__ __forceinline__ uint32_t packed_key(uint16_t bits, int expert) {
   return (bf16_rank(bits) << 9) | static_cast<uint32_t>(kExperts - 1 - expert);
 }
 
+__device__ __forceinline__ uint32_t fp32_rank(uint32_t bits) {
+  if ((bits & 0x7fffffffu) == 0) bits = 0;
+  if ((bits & 0x7f800000u) == 0x7f800000u && (bits & 0x007fffffu) != 0) {
+    return 1;
+  }
+  const uint32_t ordered = (bits & 0x80000000u) ? ~bits : (bits ^ 0x80000000u);
+  if (bits == 0xff800000u) return 0;
+  return ordered - 0x007fffffu + 2u;
+}
+
+__device__ __forceinline__ float fp32_rank_to_float(uint32_t rank) {
+  if (rank == 0) return -INFINITY;
+  if (rank == 1) return -FLT_MAX;
+  const uint32_t ordered = rank + 0x007fffffu - 2u;
+  const uint32_t bits =
+      (ordered & 0x80000000u) ? (ordered ^ 0x80000000u) : ~ordered;
+  return __uint_as_float(bits);
+}
+
+__device__ __forceinline__ uint64_t packed_fp32_key(uint32_t bits, int expert) {
+  return (static_cast<uint64_t>(fp32_rank(bits)) << 9) |
+         static_cast<uint32_t>(kExperts - 1 - expert);
+}
+
 __device__ __forceinline__ void sort_pair_desc(uint32_t& first,
                                                uint32_t& second) {
   const uint32_t high = first > second ? first : second;
@@ -798,6 +822,39 @@ __device__ __forceinline__ void sort8_desc(uint32_t& k0, uint32_t& k1,
                                            uint32_t& k2, uint32_t& k3,
                                            uint32_t& k4, uint32_t& k5,
                                            uint32_t& k6, uint32_t& k7) {
+  sort_pair_desc(k0, k1);
+  sort_pair_desc(k2, k3);
+  sort_pair_desc(k4, k5);
+  sort_pair_desc(k6, k7);
+  sort_pair_desc(k0, k2);
+  sort_pair_desc(k1, k3);
+  sort_pair_desc(k4, k6);
+  sort_pair_desc(k5, k7);
+  sort_pair_desc(k1, k2);
+  sort_pair_desc(k5, k6);
+  sort_pair_desc(k0, k4);
+  sort_pair_desc(k3, k7);
+  sort_pair_desc(k1, k5);
+  sort_pair_desc(k2, k6);
+  sort_pair_desc(k1, k4);
+  sort_pair_desc(k3, k6);
+  sort_pair_desc(k2, k4);
+  sort_pair_desc(k3, k5);
+  sort_pair_desc(k3, k4);
+}
+
+__device__ __forceinline__ void sort_pair_desc(uint64_t& first,
+                                               uint64_t& second) {
+  const uint64_t high = first > second ? first : second;
+  const uint64_t low = first > second ? second : first;
+  first = high;
+  second = low;
+}
+
+__device__ __forceinline__ void sort8_desc(uint64_t& k0, uint64_t& k1,
+                                           uint64_t& k2, uint64_t& k3,
+                                           uint64_t& k4, uint64_t& k5,
+                                           uint64_t& k6, uint64_t& k7) {
   sort_pair_desc(k0, k1);
   sort_pair_desc(k2, k3);
   sort_pair_desc(k4, k5);
@@ -891,6 +948,77 @@ __global__ __launch_bounds__(kWaveSize* RowsPerBlock) void top10_kernel(
   #endif
 }
 
+template <int RowsPerBlock>
+__global__ __launch_bounds__(kWaveSize* RowsPerBlock) void top10_fp32_kernel(
+    const float* logits, const bool* is_padding, float* weights, int32_t* ids,
+    int32_t* token_expert_indices, int rows) {
+  #if defined(__gfx90a__)
+  const int lane = threadIdx.x & (kWaveSize - 1);
+  const int wave = threadIdx.x / kWaveSize;
+  const int row = static_cast<int>(blockIdx.x) * RowsPerBlock + wave;
+  if (row >= rows) return;
+
+  const uint4* row_logits = reinterpret_cast<const uint4*>(
+      logits + static_cast<int64_t>(row) * kExperts);
+  const uint4 packed0 = row_logits[lane * 2];
+  const uint4 packed1 = row_logits[lane * 2 + 1];
+  const int expert0 = lane * kValuesPerLane;
+  uint64_t k0 = packed_fp32_key(packed0.x, expert0);
+  uint64_t k1 = packed_fp32_key(packed0.y, expert0 + 1);
+  uint64_t k2 = packed_fp32_key(packed0.z, expert0 + 2);
+  uint64_t k3 = packed_fp32_key(packed0.w, expert0 + 3);
+  uint64_t k4 = packed_fp32_key(packed1.x, expert0 + 4);
+  uint64_t k5 = packed_fp32_key(packed1.y, expert0 + 5);
+  uint64_t k6 = packed_fp32_key(packed1.z, expert0 + 6);
+  uint64_t k7 = packed_fp32_key(packed1.w, expert0 + 7);
+  sort8_desc(k0, k1, k2, k3, k4, k5, k6, k7);
+
+  uint64_t selected_key = 0;
+    #pragma unroll
+  for (int slot = 0; slot < kTopK; ++slot) {
+    uint64_t best_key = k0;
+    #pragma unroll
+    for (int mask = kWaveSize / 2; mask > 0; mask >>= 1) {
+      const uint64_t other = __shfl_xor(best_key, mask, kWaveSize);
+      best_key = other > best_key ? other : best_key;
+    }
+    if (lane == slot) selected_key = best_key;
+    const int best_expert =
+        kExperts - 1 - static_cast<int>(best_key & (kExperts - 1));
+    if (best_expert / kValuesPerLane == lane) {
+      k0 = k1;
+      k1 = k2;
+      k2 = k3;
+      k3 = k4;
+      k4 = k5;
+      k5 = k6;
+      k6 = k7;
+      k7 = 0;
+    }
+  }
+
+  const float selected_value =
+      fp32_rank_to_float(static_cast<uint32_t>(selected_key >> 9));
+  const float maximum = lane0_broadcast(selected_value);
+  const float exponent = lane < kTopK ? expf(selected_value - maximum) : 0.0f;
+  float denominator = exponent;
+    #pragma unroll
+  for (int mask = 8; mask > 0; mask >>= 1) {
+    denominator += __shfl_xor(denominator, mask, kWaveSize);
+  }
+
+  if (lane < kTopK) {
+    const int output = row * kTopK + lane;
+    ids[output] = is_padding != nullptr && is_padding[row]
+                      ? -1
+                      : kExperts - 1 -
+                            static_cast<int>(selected_key & (kExperts - 1));
+    weights[output] = exponent / denominator;
+    token_expert_indices[output] = lane * rows + row;
+  }
+  #endif
+}
+
 bool flag_enabled() {
   const char* value = std::getenv("VLLM_ROCM_QWEN38_TOP10");
   return value != nullptr &&
@@ -908,18 +1036,28 @@ bool matches_contract(const torch::stable::Tensor& topk_weights,
                       bool renormalize,
                       const std::optional<torch::stable::Tensor>& bias,
                       const std::optional<torch::stable::Tensor>& is_padding) {
-  if (!flag_enabled() || !renormalize || bias.has_value() ||
-      is_padding.has_value()) {
+  if (!flag_enabled() || !renormalize || bias.has_value()) {
     return false;
   }
   if (std::strncmp(get_device_prop()->gcnArchName, "gfx90a", 6) != 0 ||
       gating_output.dim() != 2 || gating_output.size(0) <= 0 ||
       gating_output.size(0) > INT32_MAX || gating_output.size(1) != kExperts ||
       !gating_output.is_contiguous() ||
-      gating_output.scalar_type() != torch::headeronly::ScalarType::BFloat16) {
+      (gating_output.scalar_type() != torch::headeronly::ScalarType::BFloat16 &&
+       gating_output.scalar_type() != torch::headeronly::ScalarType::Float)) {
     return false;
   }
   const int64_t rows = gating_output.size(0);
+  if (is_padding.has_value()) {
+    const torch::stable::Tensor& padding = is_padding.value();
+    if (gating_output.scalar_type() != torch::headeronly::ScalarType::Float ||
+        padding.dim() != 1 || padding.size(0) != rows ||
+        padding.scalar_type() != torch::headeronly::ScalarType::Bool ||
+        !padding.is_contiguous() ||
+        padding.get_device_index() != gating_output.get_device_index()) {
+      return false;
+    }
+  }
   const auto output_matches = [rows](const torch::stable::Tensor& output,
                                      torch::headeronly::ScalarType dtype) {
     return output.dim() == 2 && output.size(0) == rows &&
@@ -939,14 +1077,23 @@ template <int RowsPerBlock>
 void launch(const torch::stable::Tensor& gating_output,
             torch::stable::Tensor& topk_weights,
             torch::stable::Tensor& topk_indices,
-            torch::stable::Tensor& token_expert_indices, int rows,
-            cudaStream_t stream) {
-  top10_kernel<RowsPerBlock><<<(rows + RowsPerBlock - 1) / RowsPerBlock,
-                               kWaveSize * RowsPerBlock, 0, stream>>>(
-      reinterpret_cast<const uint16_t*>(gating_output.const_data_ptr()),
-      topk_weights.mutable_data_ptr<float>(),
-      topk_indices.mutable_data_ptr<int32_t>(),
-      token_expert_indices.mutable_data_ptr<int32_t>(), rows);
+            torch::stable::Tensor& token_expert_indices, const bool* is_padding,
+            int rows, cudaStream_t stream) {
+  const dim3 grid((rows + RowsPerBlock - 1) / RowsPerBlock);
+  const dim3 block(kWaveSize * RowsPerBlock);
+  if (gating_output.scalar_type() == torch::headeronly::ScalarType::BFloat16) {
+    top10_kernel<RowsPerBlock><<<grid, block, 0, stream>>>(
+        reinterpret_cast<const uint16_t*>(gating_output.const_data_ptr()),
+        topk_weights.mutable_data_ptr<float>(),
+        topk_indices.mutable_data_ptr<int32_t>(),
+        token_expert_indices.mutable_data_ptr<int32_t>(), rows);
+  } else {
+    top10_fp32_kernel<RowsPerBlock><<<grid, block, 0, stream>>>(
+        gating_output.const_data_ptr<float>(), is_padding,
+        topk_weights.mutable_data_ptr<float>(),
+        topk_indices.mutable_data_ptr<int32_t>(),
+        token_expert_indices.mutable_data_ptr<int32_t>(), rows);
+  }
 }
 
 bool launch_if_supported(torch::stable::Tensor& topk_weights,
@@ -961,15 +1108,18 @@ bool launch_if_supported(torch::stable::Tensor& topk_weights,
     return false;
   }
   const int rows = static_cast<int>(gating_output.size(0));
+  const bool* padding_ptr = is_padding.has_value()
+                                ? is_padding.value().const_data_ptr<bool>()
+                                : nullptr;
   if ((rows >= 264 && rows <= 720) || (rows >= 1425 && rows <= 3072)) {
     launch<2>(gating_output, topk_weights, topk_indices, token_expert_indices,
-              rows, stream);
+              padding_ptr, rows, stream);
   } else if ((rows >= 721 && rows <= 1424) || (rows >= 3073 && rows <= 6144)) {
     launch<8>(gating_output, topk_weights, topk_indices, token_expert_indices,
-              rows, stream);
+              padding_ptr, rows, stream);
   } else {
     launch<1>(gating_output, topk_weights, topk_indices, token_expert_indices,
-              rows, stream);
+              padding_ptr, rows, stream);
   }
   return true;
 }

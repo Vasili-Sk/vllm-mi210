@@ -291,31 +291,88 @@ def _is_gfx90a() -> bool:
 def _selected_only_top10_reference(
     logits: torch.Tensor,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    bits = logits.view(torch.uint16).cpu().numpy().astype(np.uint32)
-    canonical = np.where((bits & 0x7FFF) == 0, 0, bits)
-    is_nan = ((canonical & 0x7F80) == 0x7F80) & ((canonical & 0x007F) != 0)
-    ordered = np.where(
-        (canonical & 0x8000) != 0,
-        (~canonical) & 0xFFFF,
-        canonical ^ 0x8000,
-    )
-    rank = ordered - 0x7F + 2
-    rank = np.where(canonical == 0xFF80, 0, rank)
-    rank = np.where(is_nan, 1, rank).astype(np.uint32)
-    expert = np.arange(512, dtype=np.uint32)[None, :]
+    if logits.dtype == torch.bfloat16:
+        bits = logits.view(torch.uint16).cpu().numpy().astype(np.uint32)
+        canonical = np.where((bits & 0x7FFF) == 0, 0, bits)
+        is_nan = ((canonical & 0x7F80) == 0x7F80) & ((canonical & 0x007F) != 0)
+        ordered = np.where(
+            (canonical & 0x8000) != 0,
+            (~canonical) & 0xFFFF,
+            canonical ^ 0x8000,
+        )
+        rank = ordered - 0x7F + 2
+        rank = np.where(canonical == 0xFF80, 0, rank)
+        rank = np.where(is_nan, 1, rank).astype(np.uint64)
+        selected_bias = 0x7F
+        selected_mask = 0xFFFF
+        selected_sign = 0x8000
+    else:
+        assert logits.dtype == torch.float32
+        bits = logits.view(torch.uint32).cpu().numpy().astype(np.uint64)
+        canonical = np.where((bits & 0x7FFFFFFF) == 0, 0, bits)
+        is_nan = ((canonical & 0x7F800000) == 0x7F800000) & (
+            (canonical & 0x007FFFFF) != 0
+        )
+        ordered = np.where(
+            (canonical & 0x80000000) != 0,
+            (~canonical) & 0xFFFFFFFF,
+            canonical ^ 0x80000000,
+        )
+        rank = ordered - 0x007FFFFF + 2
+        rank = np.where(canonical == 0xFF800000, 0, rank)
+        rank = np.where(is_nan, 1, rank).astype(np.uint64)
+        selected_bias = 0x007FFFFF
+        selected_mask = 0xFFFFFFFF
+        selected_sign = 0x80000000
+
+    expert = np.arange(512, dtype=np.uint64)[None, :]
     keys = (rank << 9) | (511 - expert)
     ids = np.argsort(keys, axis=1)[:, -10:][:, ::-1].copy().astype(np.int32)
     selected_rank = np.take_along_axis(rank, ids, axis=1)
-    selected_ordered = selected_rank + 0x7F - 2
+    selected_ordered = selected_rank + selected_bias - 2
     selected_bits = np.where(
-        (selected_ordered & 0x8000) != 0,
-        selected_ordered ^ 0x8000,
-        (~selected_ordered) & 0xFFFF,
-    ).astype(np.uint16)
-    selected = (selected_bits.astype(np.uint32) << 16).view(np.float32)
+        (selected_ordered & selected_sign) != 0,
+        selected_ordered ^ selected_sign,
+        (~selected_ordered) & selected_mask,
+    ).astype(np.uint32)
+    if logits.dtype == torch.bfloat16:
+        selected_bits <<= 16
+    selected = selected_bits.view(np.float32)
     selected = np.where(selected_rank == 0, -np.inf, selected)
     selected = np.where(selected_rank == 1, -np.finfo(np.float32).max, selected)
     weights = torch.softmax(torch.from_numpy(selected.copy()), dim=1)
+    ids_tensor = torch.from_numpy(ids)
+    rows = torch.arange(logits.shape[0], dtype=torch.int32)[:, None]
+    slots = torch.arange(10, dtype=torch.int32)[None, :]
+    token_expert_indices = slots * logits.shape[0] + rows
+    return weights, ids_tensor, token_expert_indices
+
+
+def _independent_selected_only_top10_reference(
+    logits: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    values = logits.float().cpu().numpy()
+    ids = np.empty((values.shape[0], 10), dtype=np.int32)
+    selected = np.empty((values.shape[0], 10), dtype=np.float32)
+    for row_index, row in enumerate(values):
+
+        def order_key(
+            expert: int, row_values: np.ndarray = row
+        ) -> tuple[int, float, int]:
+            value = float(row_values[expert])
+            if np.isnan(value):
+                return (1, 0.0, -expert)
+            if np.isneginf(value):
+                return (0, 0.0, -expert)
+            return (2, value, -expert)
+
+        row_ids = sorted(range(512), key=order_key, reverse=True)[:10]
+        ids[row_index] = row_ids
+        row_selected = row[row_ids].astype(np.float32, copy=True)
+        row_selected[np.isnan(row_selected)] = -np.finfo(np.float32).max
+        selected[row_index] = row_selected
+
+    weights = torch.softmax(torch.from_numpy(selected), dim=1)
     ids_tensor = torch.from_numpy(ids)
     rows = torch.arange(logits.shape[0], dtype=torch.int32)[:, None]
     slots = torch.arange(10, dtype=torch.int32)[None, :]
@@ -377,11 +434,14 @@ _QWEN38_TOP10_SHAPES = sorted(
 
 
 @pytest.mark.skipif(not _is_gfx90a(), reason="Requires ROCm gfx90a")
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
 @pytest.mark.parametrize("rows", _QWEN38_TOP10_SHAPES)
-def test_qwen38_selected_only_top10(rows: int, monkeypatch: pytest.MonkeyPatch):
+def test_qwen38_selected_only_top10(
+    rows: int, dtype: torch.dtype, monkeypatch: pytest.MonkeyPatch
+):
     monkeypatch.setenv("VLLM_ROCM_QWEN38_TOP10", "1")
     torch.manual_seed(rows)
-    logits = torch.randn((rows, 512), dtype=torch.bfloat16, device="cuda")
+    logits = torch.randn((rows, 512), dtype=dtype, device="cuda")
 
     weights, ids, token_expert_indices = _run_topk_softmax(logits)
     ref_weights, ref_ids, ref_token_expert_indices = _selected_only_top10_reference(
@@ -409,7 +469,7 @@ def test_qwen38_selected_only_top10_special_values(
     monkeypatch: pytest.MonkeyPatch,
 ):
     monkeypatch.setenv("VLLM_ROCM_QWEN38_TOP10", "true")
-    bits = torch.zeros((8, 512), dtype=torch.uint16)
+    bits = torch.zeros((9, 512), dtype=torch.uint16)
     bits[0].fill_(0x3FA0)
     bits[1, 0::2] = 0x8000
     bits[1, 1::2] = 0x0000
@@ -421,20 +481,123 @@ def test_qwen38_selected_only_top10_special_values(
     bits[5, 40:] = 0xFF80
     bits[6] = torch.arange(512, dtype=torch.int32).to(torch.uint16)
     bits[7] = torch.arange(512, dtype=torch.int32).flip(0).to(torch.uint16)
+    bits[8].fill_(0x7FC1)
+    bits[8, 0] = 0xFF80
     logits = bits.view(torch.bfloat16).cuda()
 
     weights, ids, token_expert_indices = _run_topk_softmax(logits)
     ref_weights, ref_ids, ref_token_expert_indices = _selected_only_top10_reference(
         logits
     )
+    independent = _independent_selected_only_top10_reference(logits)
 
     assert torch.equal(ids.cpu(), ref_ids)
     assert torch.equal(token_expert_indices.cpu(), ref_token_expert_indices)
     torch.testing.assert_close(
         weights.cpu(), ref_weights, atol=5e-7, rtol=1e-6, equal_nan=True
     )
+    actual_outputs = (weights.cpu(), ids.cpu(), token_expert_indices.cpu())
+    for actual, expected in zip(actual_outputs, independent):
+        torch.testing.assert_close(
+            actual, expected, atol=5e-7, rtol=1e-6, equal_nan=True
+        )
     assert ids[4].cpu().tolist() == list(range(10))
+    assert ids[8].cpu().tolist() == list(range(1, 11))
     torch.testing.assert_close(weights[4].cpu(), torch.full((10,), 0.1), atol=0, rtol=0)
+
+
+@pytest.mark.skipif(not _is_gfx90a(), reason="Requires ROCm gfx90a")
+def test_qwen38_selected_only_top10_fp32_special_values(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    monkeypatch.setenv("VLLM_ROCM_QWEN38_TOP10", "true")
+    bits = torch.zeros((9, 512), dtype=torch.uint32)
+    bits[0].fill_(0x3FA00000)
+    bits[1, 0::2] = 0x80000000
+    bits[1, 1::2] = 0x00000000
+    bits[2].fill_(0x7F800000)
+    bits[3].fill_(0xFF800000)
+    bits[4].fill_(0x7FC00001)
+    bits[5, :20] = 0x7F800000
+    bits[5, 20:40] = 0x7FC00001
+    bits[5, 40:] = 0xFF800000
+    adjacent = torch.arange(512, dtype=torch.int64) + 0x3F800000
+    bits[6] = adjacent.to(torch.uint32)
+    bits[7] = adjacent.flip(0).to(torch.uint32)
+    bits[8].fill_(0x7FC00001)
+    bits[8, 0] = 0xFF800000
+    logits = bits.view(torch.float32).cuda()
+
+    weights, ids, token_expert_indices = _run_topk_softmax(logits)
+    ref_weights, ref_ids, ref_token_expert_indices = _selected_only_top10_reference(
+        logits
+    )
+    independent = _independent_selected_only_top10_reference(logits)
+
+    assert torch.equal(ids.cpu(), ref_ids)
+    assert torch.equal(token_expert_indices.cpu(), ref_token_expert_indices)
+    torch.testing.assert_close(
+        weights.cpu(), ref_weights, atol=5e-7, rtol=1e-6, equal_nan=True
+    )
+    actual_outputs = (weights.cpu(), ids.cpu(), token_expert_indices.cpu())
+    for actual, expected in zip(actual_outputs, independent):
+        torch.testing.assert_close(
+            actual, expected, atol=5e-7, rtol=1e-6, equal_nan=True
+        )
+    assert ids[4].cpu().tolist() == list(range(10))
+    assert ids[8].cpu().tolist() == list(range(1, 11))
+    torch.testing.assert_close(weights[4].cpu(), torch.full((10,), 0.1), atol=0, rtol=0)
+
+
+@pytest.mark.skipif(not _is_gfx90a(), reason="Requires ROCm gfx90a")
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
+@pytest.mark.parametrize("rows", [1, 2048])
+def test_qwen38_selected_only_top10_matches_original_finite(
+    rows: int, dtype: torch.dtype, monkeypatch: pytest.MonkeyPatch
+):
+    torch.manual_seed(31 + rows)
+    logits = torch.randn((rows, 512), dtype=dtype, device="cuda")
+
+    monkeypatch.setenv("VLLM_ROCM_QWEN38_TOP10", "0")
+    original = _run_topk_softmax(logits)
+    monkeypatch.setenv("VLLM_ROCM_QWEN38_TOP10", "1")
+    candidate = _run_topk_softmax(logits)
+
+    assert torch.equal(candidate[1], original[1])
+    assert torch.equal(candidate[2], original[2])
+    assert torch.equal(torch.isnan(candidate[0]), torch.isnan(original[0]))
+    difference = (candidate[0] - original[0]).abs()
+    assert difference.max().item() <= 5e-7
+    assert (
+        torch.linalg.vector_norm(difference.double())
+        / torch.linalg.vector_norm(original[0].double())
+        <= 1e-6
+    )
+    assert (candidate[0].sum(dim=1) - 1).abs().max().item() <= 1e-6
+
+
+@pytest.mark.skipif(not _is_gfx90a(), reason="Requires ROCm gfx90a")
+def test_qwen38_fp32_padding_mask(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setenv("VLLM_ROCM_QWEN38_TOP10", "1")
+    torch.manual_seed(37)
+    logits = torch.randn((8, 512), dtype=torch.float32, device="cuda")
+    padding = torch.tensor(
+        [False, True, False, True, False, False, True, False],
+        dtype=torch.bool,
+        device="cuda",
+    )
+
+    weights, ids, token_expert_indices = _run_topk_softmax(logits, is_padding=padding)
+    ref_weights, ref_ids, ref_token_expert_indices = (
+        _independent_selected_only_top10_reference(logits)
+    )
+    ref_ids[padding.cpu()] = -1
+
+    assert torch.equal(ids.cpu(), ref_ids)
+    assert torch.equal(token_expert_indices.cpu(), ref_token_expert_indices)
+    torch.testing.assert_close(
+        weights.cpu(), ref_weights, atol=5e-7, rtol=1e-6, equal_nan=True
+    )
 
 
 @pytest.mark.skipif(not _is_gfx90a(), reason="Requires ROCm gfx90a")
@@ -478,7 +641,7 @@ def test_qwen38_top10_nonmatching_contract_uses_fallback(
     if case == "renormalize":
         kwargs["renormalize"] = False
     elif case == "dtype":
-        logits = logits.float()
+        logits = logits.half()
     elif case == "topk":
         kwargs["topk"] = 9
     elif case == "indices_dtype":
@@ -501,10 +664,13 @@ def test_qwen38_top10_nonmatching_contract_uses_fallback(
 
 
 @pytest.mark.skipif(not _is_gfx90a(), reason="Requires ROCm gfx90a")
-def test_qwen38_top10_is_deterministic(monkeypatch: pytest.MonkeyPatch):
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
+def test_qwen38_top10_is_deterministic(
+    dtype: torch.dtype, monkeypatch: pytest.MonkeyPatch
+):
     monkeypatch.setenv("VLLM_ROCM_QWEN38_TOP10", "1")
     torch.manual_seed(23)
-    logits = torch.randn((15, 512), dtype=torch.bfloat16, device="cuda")
+    logits = torch.randn((15, 512), dtype=dtype, device="cuda")
     expected = tuple(tensor.clone() for tensor in _run_topk_softmax(logits))
     for _ in range(99):
         actual = _run_topk_softmax(logits)
