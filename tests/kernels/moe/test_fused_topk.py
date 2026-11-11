@@ -614,6 +614,7 @@ def test_qwen38_fp32_rejects_malformed_padding(
         "topk_weights",
         "topk_indices",
         "token_expert_indices",
+        "bias",
         "is_padding",
     ],
 )
@@ -629,6 +630,7 @@ def test_topk_softmax_rejects_cpu_tensor_before_dispatch(
         "token_expert_indices": torch.empty(
             (rows, 10), dtype=torch.int32, device="cuda"
         ),
+        "bias": torch.zeros(512, dtype=torch.float32, device="cuda"),
         "is_padding": torch.zeros(rows, dtype=torch.bool, device="cuda"),
     }
     tensors[cpu_tensor] = tensors[cpu_tensor].cpu()
@@ -642,6 +644,7 @@ def test_topk_softmax_rejects_cpu_tensor_before_dispatch(
             tensors["token_expert_indices"],
             tensors["gating_output"],
             True,
+            e_score_correction_bias=tensors["bias"],
             is_padding=tensors["is_padding"],
         )
 
@@ -652,7 +655,7 @@ def test_topk_softmax_rejects_cpu_tensor_before_dispatch(
 )
 @pytest.mark.parametrize(
     "other_device_tensor",
-    ["topk_weights", "topk_indices", "token_expert_indices", "is_padding"],
+    ["topk_weights", "topk_indices", "token_expert_indices", "bias", "is_padding"],
 )
 def test_topk_softmax_rejects_other_cuda_device_before_dispatch(
     other_device_tensor: str, monkeypatch: pytest.MonkeyPatch
@@ -666,6 +669,7 @@ def test_topk_softmax_rejects_other_cuda_device_before_dispatch(
         "token_expert_indices": torch.empty(
             (rows, 10), dtype=torch.int32, device="cuda:0"
         ),
+        "bias": torch.zeros(512, dtype=torch.float32, device="cuda:0"),
         "is_padding": torch.zeros(rows, dtype=torch.bool, device="cuda:0"),
     }
     tensors[other_device_tensor] = tensors[other_device_tensor].to("cuda:1")
@@ -677,6 +681,7 @@ def test_topk_softmax_rejects_other_cuda_device_before_dispatch(
             tensors["token_expert_indices"],
             tensors["gating_output"],
             True,
+            e_score_correction_bias=tensors["bias"],
             is_padding=tensors["is_padding"],
         )
 

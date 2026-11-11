@@ -1204,6 +1204,7 @@ void validate_topk_softmax_devices(
     const torch::stable::Tensor& topk_indices,
     const torch::stable::Tensor& token_expert_indices,
     const torch::stable::Tensor& gating_output,
+    const std::optional<torch::stable::Tensor>& bias,
     const std::optional<torch::stable::Tensor>& is_padding) {
   STD_TORCH_CHECK(gating_output.is_cuda(),
                   "topk_softmax: gating_output must be a CUDA tensor");
@@ -1219,6 +1220,9 @@ void validate_topk_softmax_devices(
   validate_tensor(topk_weights, "topk_weights");
   validate_tensor(topk_indices, "topk_indices");
   validate_tensor(token_expert_indices, "token_expert_indices");
+  if (bias.has_value()) {
+    validate_tensor(bias.value(), "bias");
+  }
   if (is_padding.has_value()) {
     validate_tensor(is_padding.value(), "is_padding");
   }
@@ -1234,7 +1238,7 @@ void topk_softmax(
     std::optional<torch::stable::Tensor> is_padding)
 {
     validate_topk_softmax_devices(topk_weights, topk_indices,
-                                  token_expert_indices, gating_output,
+                                  token_expert_indices, gating_output, bias,
                                   is_padding);
     const int num_experts = gating_output.size(-1);
     const auto num_tokens = gating_output.numel() / num_experts;
