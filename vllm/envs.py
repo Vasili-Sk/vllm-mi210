@@ -151,7 +151,7 @@ if TYPE_CHECKING:
     VLLM_ROCM_USE_AITER_TRITON_GEMM: bool = True
     VLLM_ROCM_USE_SKINNY_GEMM: bool = True
     VLLM_ROCM_QSA_FUSED: bool = True
-    VLLM_ROCM_QWEN38_TOP10: bool = False
+    VLLM_ROCM_QWEN38_TOP10: bool = True
     VLLM_ROCM_NATIVE_ROUTER_SHARED_GATE: bool = True
     VLLM_ROCM_FP8_PADDING: bool = True
     VLLM_ROCM_MOE_PADDING: bool = True
@@ -1377,8 +1377,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
         in ("true", "1")
     ),
     # Use the gfx90a selected-only Qwen3.8 top-10 router kernel.
+    # Set 0 to use the generic fallback.
     "VLLM_ROCM_QWEN38_TOP10": lambda: (
-        os.getenv("VLLM_ROCM_QWEN38_TOP10", "False").lower() in ("true", "1")
+        os.getenv("VLLM_ROCM_QWEN38_TOP10", "True").lower() in ("true", "1")
     ),
     # Guarded native FP32 router/shared scores. Set 0 for the original path.
     "VLLM_ROCM_NATIVE_ROUTER_SHARED_GATE": lambda: bool(

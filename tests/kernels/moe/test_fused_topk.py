@@ -12,6 +12,7 @@ import pytest
 import torch
 
 import vllm._custom_ops as ops
+import vllm.envs as envs
 from vllm.model_executor.layers.fused_moe.router.fused_topk_bias_router import (
     fused_topk_bias,
 )
@@ -286,6 +287,21 @@ def _is_gfx90a() -> bool:
         return False
     properties = torch.cuda.get_device_properties(0)
     return getattr(properties, "gcnArchName", "").startswith("gfx90a")
+
+
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [(None, True), ("0", False), ("1", True), ("true", True), ("invalid", False)],
+)
+def test_qwen38_top10_environment_default(
+    value: str | None, expected: bool, monkeypatch: pytest.MonkeyPatch
+):
+    name = "VLLM_ROCM_QWEN38_TOP10"
+    if value is None:
+        monkeypatch.delenv(name, raising=False)
+    else:
+        monkeypatch.setenv(name, value)
+    assert envs.environment_variables[name]() is expected
 
 
 def _selected_only_top10_reference(
@@ -711,14 +727,28 @@ def test_qwen38_fp32_padding_mask(monkeypatch: pytest.MonkeyPatch):
 
 
 @pytest.mark.skipif(not _is_gfx90a(), reason="Requires ROCm gfx90a")
-@pytest.mark.parametrize("flag", [None, "0", "invalid"])
+def test_qwen38_top10_flag_defaults_on(monkeypatch: pytest.MonkeyPatch):
+    bits = torch.full((1, 512), 0x7FC00001, dtype=torch.uint32)
+    logits = bits.view(torch.float32).cuda()
+
+    monkeypatch.delenv("VLLM_ROCM_QWEN38_TOP10", raising=False)
+    default = _run_topk_softmax(logits)
+    torch.testing.assert_close(
+        default[0].cpu(), torch.full((1, 10), 0.1), atol=0, rtol=0
+    )
+    assert default[1].cpu().tolist() == [list(range(10))]
+
+    monkeypatch.setenv("VLLM_ROCM_QWEN38_TOP10", "0")
+    fallback = _run_topk_softmax(logits)
+    assert not torch.equal(default[0], fallback[0])
+
+
+@pytest.mark.skipif(not _is_gfx90a(), reason="Requires ROCm gfx90a")
+@pytest.mark.parametrize("flag", ["0", "invalid"])
 def test_qwen38_top10_flag_off_preserves_fallback(
-    flag: str | None, monkeypatch: pytest.MonkeyPatch
+    flag: str, monkeypatch: pytest.MonkeyPatch
 ):
-    if flag is None:
-        monkeypatch.delenv("VLLM_ROCM_QWEN38_TOP10", raising=False)
-    else:
-        monkeypatch.setenv("VLLM_ROCM_QWEN38_TOP10", flag)
+    monkeypatch.setenv("VLLM_ROCM_QWEN38_TOP10", flag)
     torch.manual_seed(17)
     logits = torch.randn((8, 512), dtype=torch.bfloat16, device="cuda")
     actual = _run_topk_softmax(logits)

@@ -1026,12 +1026,12 @@ __global__ __launch_bounds__(kWaveSize* RowsPerBlock) void top10_fp32_kernel(
 
 bool flag_enabled() {
   const char* value = std::getenv("VLLM_ROCM_QWEN38_TOP10");
-  return value != nullptr &&
-         (std::strcmp(value, "1") == 0 ||
-          (((value[0] == 't') || (value[0] == 'T')) &&
+  if (value == nullptr) return true;
+  return std::strcmp(value, "1") == 0 ||
+         (((value[0] == 't') || (value[0] == 'T')) &&
            ((value[1] == 'r') || (value[1] == 'R')) &&
            ((value[2] == 'u') || (value[2] == 'U')) &&
-           ((value[3] == 'e') || (value[3] == 'E')) && value[4] == '\0'));
+           ((value[3] == 'e') || (value[3] == 'E')) && value[4] == '\0');
 }
 
 bool matches_contract(const torch::stable::Tensor& topk_weights,
