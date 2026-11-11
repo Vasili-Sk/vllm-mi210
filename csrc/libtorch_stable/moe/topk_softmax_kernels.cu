@@ -762,6 +762,11 @@ constexpr int kTopK = 10;
 constexpr int kWaveSize = 64;
 [[maybe_unused]] constexpr int kValuesPerLane = 8;
 
+// Contract for the Qwen3.8 specialization: +0 and -0 are one value.
+// +infinity and finite values use descending numeric order, then NaN, then
+// -infinity; equal values use ascending expert ID. Softmax covers only the ten
+// selected values. Ten selected -infinities produce NaN weights. Padding writes
+// expert ID -1 only; it preserves the selected weights and source indices.
 __device__ __forceinline__ uint32_t bf16_rank(uint16_t bits) {
   if ((bits & 0x7fffu) == 0) bits = 0;
   if ((bits & 0x7f80u) == 0x7f80u && (bits & 0x007fu) != 0) return 1;
@@ -1053,8 +1058,7 @@ bool matches_contract(const torch::stable::Tensor& topk_weights,
     if (gating_output.scalar_type() != torch::headeronly::ScalarType::Float ||
         padding.dim() != 1 || padding.size(0) != rows ||
         padding.scalar_type() != torch::headeronly::ScalarType::Bool ||
-        !padding.is_contiguous() ||
-        padding.get_device_index() != gating_output.get_device_index()) {
+        !padding.is_contiguous()) {
       return false;
     }
   }
@@ -1195,6 +1199,31 @@ void dispatch_topk_launch(
     }
 }
 
+void validate_topk_softmax_devices(
+    const torch::stable::Tensor& topk_weights,
+    const torch::stable::Tensor& topk_indices,
+    const torch::stable::Tensor& token_expert_indices,
+    const torch::stable::Tensor& gating_output,
+    const std::optional<torch::stable::Tensor>& is_padding) {
+  STD_TORCH_CHECK(gating_output.is_cuda(),
+                  "topk_softmax: gating_output must be a CUDA tensor");
+  const int device_index = gating_output.get_device_index();
+  const auto validate_tensor =
+      [device_index](const torch::stable::Tensor& tensor, const char* name) {
+        STD_TORCH_CHECK(tensor.is_cuda(), "topk_softmax: ", name,
+                        " must be a CUDA tensor");
+        STD_TORCH_CHECK(tensor.get_device_index() == device_index,
+                        "topk_softmax: ", name,
+                        " must be on the same CUDA device as gating_output");
+      };
+  validate_tensor(topk_weights, "topk_weights");
+  validate_tensor(topk_indices, "topk_indices");
+  validate_tensor(token_expert_indices, "token_expert_indices");
+  if (is_padding.has_value()) {
+    validate_tensor(is_padding.value(), "is_padding");
+  }
+}
+
 void topk_softmax(
     torch::stable::Tensor& topk_weights,                // [num_tokens, topk]
     torch::stable::Tensor& topk_indices,                // [num_tokens, topk]
@@ -1204,6 +1233,9 @@ void topk_softmax(
     std::optional<torch::stable::Tensor> bias,
     std::optional<torch::stable::Tensor> is_padding)
 {
+    validate_topk_softmax_devices(topk_weights, topk_indices,
+                                  token_expert_indices, gating_output,
+                                  is_padding);
     const int num_experts = gating_output.size(-1);
     const auto num_tokens = gating_output.numel() / num_experts;
     const int topk = topk_weights.size(-1);
