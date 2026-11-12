@@ -80,6 +80,10 @@ ignore-hidden = false
 [tool.typos.default.extend-identifiers]
 iy = "iy"
 
+[tool.typos.default.extend-words]
+# AMD term: Vector ALU. Used in the gfx90a kernel design notes.
+VALU = "VALU"
+
 [tool.pytest.ini_options]
 markers = [
     "slow: marks tests as slow (large model downloads, requires GPU)",

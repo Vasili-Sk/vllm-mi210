@@ -3,11 +3,17 @@
 //
 // Q361 — host adapter for the promoted IQ4_XS BF16-MFMA decode consumer.
 //
-// The device body is the accepted Q350 source, copied verbatim and included
-// here so that the kernel definition and its launch live in one translation
-// unit. Nothing in `iq4_xs_bf16_mfma_q350.cu` is edited: its SHA-256 must stay
-// 77dc7f68586d582d22d7cbf01acb394c0b29f7887adbe7c5641df6ef368d4f20, the SHA of
-// the source that produced the verified code object.
+// The device body is the accepted Q350 source, included here so that the kernel
+// definition and its launch live in one translation unit. The file was
+// reformatted to the repository's .clang-format (clang-format 21.1.2, the
+// pre-commit-pinned version, 0 violations) and one explanatory comment added.
+// No token that reaches codegen changed: the device assembly generated from
+// f118f6f0fbfbd4fc45ae5ce05e2b43f25fd1b27ade63a96b97acf0bb87b1478b is identical
+// to the assembly generated from the verified source
+// 77dc7f68586d582d22d7cbf01acb394c0b29f7887adbe7c5641df6ef368d4f20, after
+// normalizing the content-derived __hip_cuid symbol. If this file is edited
+// again, regenerate the device assembly and re-prove that equality before
+// updating this SHA.
 #include "iq4xs_bf16_mfma.h"
 
 #include <torch/csrc/stable/ops.h>

@@ -87,7 +87,7 @@ if _should_build_extension():
     if is_rocm:
         # Q361: promoted IQ4_XS BF16-MFMA decode consumer (star R728, q350_wf).
         # The device body uses v_mfma_f32_4x4x4bf16_1k, so it is built on the ROCm
-        # path only; the dispatch guard compiles it out, and the flag defaults to 0.
+        # path only; the dispatch guard compiles it out, and the flag defaults to 1.
         gguf_gfx90a_sources = [
             "vllm_gguf_plugin/csrc/gguf/iq4xs_bf16_mfma.cu",
         ]
