@@ -69,7 +69,7 @@ bool flag_enabled() {
   // into the captured graph and replay never re-reads the environment.
   static const int state = []() {
     const char* raw = std::getenv("VLLM_GGUF_IQ4XS_BF16_MFMA");
-    if (raw == nullptr) return 0;
+    if (raw == nullptr) return 1;
     const std::string value = normalized(raw);
     if (value == "1" || value == "true") return 1;
     if (value == "0" || value == "false") return 0;

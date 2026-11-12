@@ -32,8 +32,8 @@ using Stream = cudaStream_t;
 
 // Flag `VLLM_GGUF_IQ4XS_BF16_MFMA`, parsed once per process at the first launch
 // decision. Accepted values match the plugin's Python `boolean_setting`:
-// "1"/"true" enable, "0"/"false" disable, absent disables. Anything else
-// raises.
+// "1"/"true" enable, "0"/"false" disable, absent enables (default ON).
+// Anything else raises.
 bool flag_enabled();
 
 // True when the device of `device_index` is gfx90a. Cached per device.
