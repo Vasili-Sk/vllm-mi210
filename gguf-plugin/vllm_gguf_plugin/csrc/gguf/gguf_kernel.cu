@@ -16,6 +16,7 @@
 #include "mmq.cuh"
 #include "moe.cuh"
 #include "moe_vec.cuh"
+#include "iq4xs_bf16_mfma.h"
 
 using torch::headeronly::ScalarType;
 using torch::stable::Tensor;
@@ -116,6 +117,75 @@ Tensor ggml_dequantize(Tensor W,  // quant weight
   return DW;
 }
 
+// Q361 — optional gfx90a BF16-MFMA consumer for the IQ4_XS decode GEMV.
+//
+// Subject: kernels/iq4_xs-bf16x4-q350.cu, star R728, symbol `q350_wf`;
+// grid = N/8, block 128, 8 rows per workgroup, native GGUF type-23 bytes
+// (1,360 B/row at K=2560), raw BF16 activation in, BF16 out, FP32
+// accumulation, non-repack, byte factor 1.000000.
+//
+// The flag is read HERE, in C++ at the launch decision, and not in Python:
+// the served graph mode is FULL_DECODE_ONLY, so a decode step replays a
+// captured graph and never re-enters ops.py. The flag is parsed once per
+// process into a function-local static, the branch is evaluated at capture
+// time, and the kernel it launches is recorded as a graph node. Replay
+// executes that node; the choice is baked into the captured graph.
+//
+// Every guard is conjunctive. Any unlisted type, shape, dtype, stride,
+// device, alignment or architecture keeps the shipped mul_mat_vec_q path,
+// and the shipped Q8_1 activation quantize runs for it.
+static inline bool gguf_iq4xs_bf16_mfma_eligible(const Tensor& W,
+                                                 const Tensor& X, int64_t type,
+                                                 int64_t row, int64_t vecs,
+                                                 int64_t col,
+                                                 int32_t device_idx) {
+#if defined(USE_ROCM)
+  // GGML_TYPE_IQ4_XS only; no other quant reaches this branch.
+  if (type != 23) return false;
+  // Flag off: the shipped path, byte for byte.
+  if (!q361_iq4xs::flag_enabled()) return false;
+  const char* reason = nullptr;
+  if (vecs != 1) {
+    reason = "M != 1";
+  } else if (col != 2560) {
+    reason = "K != 2560";
+  } else if (row < 8 || row % 8 != 0) {
+    reason = "N is not a positive multiple of 8 (rows per workgroup)";
+  } else if (X.scalar_type() != ScalarType::BFloat16) {
+    reason = "activation is not BF16";
+  } else if (W.scalar_type() != ScalarType::Byte) {
+    reason = "weight plane is not uint8";
+  } else if (X.dim() != 2 || W.dim() != 2) {
+    reason = "operand rank is not 2";
+  } else if (!X.is_contiguous() || !W.is_contiguous()) {
+    reason = "operand is not contiguous";
+  } else if (W.size(0) != row || W.size(1) != 1360) {
+    reason = "weight plane is not [N, 1360]";
+  } else if (W.get_device_index() != device_idx) {
+    reason = "operand device mismatch";
+  } else if (!q361_iq4xs::arch_supported(device_idx)) {
+    reason = "device is not gfx90a";
+  } else if ((reinterpret_cast<uintptr_t>(W.data_ptr()) & 15u) != 0 ||
+             (reinterpret_cast<uintptr_t>(X.data_ptr()) & 15u) != 0) {
+    reason = "operand is not 16-byte aligned";
+  }
+  if (reason != nullptr) {
+    q361_iq4xs::log_fallback(reason);
+    return false;
+  }
+  return true;
+#else
+  (void)W;
+  (void)X;
+  (void)type;
+  (void)row;
+  (void)vecs;
+  (void)col;
+  (void)device_idx;
+  return false;
+#endif
+}
+
 Tensor ggml_mul_mat_vec_a8(Tensor W,  // quant weight
                            Tensor X,  // input
                            int64_t type, int64_t row) {
@@ -128,6 +198,15 @@ Tensor ggml_mul_mat_vec_a8(Tensor W,  // quant weight
                  ? torch::stable::new_zeros(W, {vecs, row}, X.scalar_type())
                  : torch::stable::new_empty(W, {vecs, row}, X.scalar_type());
   cudaStream_t stream = get_current_cuda_stream(device_idx);
+  // Q361: the BF16-MFMA consumer reads the raw activation, so this op takes
+  // no Q8_1 producer launch and allocates no quant_X scratch.
+  // Every other call keeps both.
+  if (gguf_iq4xs_bf16_mfma_eligible(W, X, type, row, vecs, col, device_idx)) {
+    q361_iq4xs::launch_bf16_mfma(W.data_ptr(), X.data_ptr(), Y.data_ptr(), row,
+                                 stream);
+    q361_iq4xs::log_engaged(row);
+    return Y;
+  }
   Tensor quant_X =
       torch::stable::new_empty(W, {vecs, padded / 32 * 9}, ScalarType::Int);
   VLLM_DISPATCH_FLOATING_TYPES(X.scalar_type(), "ggml_mul_mat_vec_a8", [&] {

@@ -83,7 +83,14 @@ if _should_build_extension():
             super().build_extensions()
 
     iq4nl_extensions = []
+    gguf_gfx90a_sources = []
     if is_rocm:
+        # Q361: promoted IQ4_XS BF16-MFMA decode consumer (star R728, q350_wf).
+        # The device body uses v_mfma_f32_4x4x4bf16_1k, so it is built on the ROCm
+        # path only; the dispatch guard compiles it out, and the flag defaults to 0.
+        gguf_gfx90a_sources = [
+            "vllm_gguf_plugin/csrc/gguf/iq4xs_bf16_mfma.cu",
+        ]
         iq4nl_build = _load_build_helper("iq4nl_build")
         q80gf_build = _load_build_helper("q80gf_build")
 
@@ -116,7 +123,8 @@ if _should_build_extension():
                 sources=[
                     "vllm_gguf_plugin/csrc/torch_bindings.cpp",
                     "vllm_gguf_plugin/csrc/gguf/gguf_kernel.cu",
-                ],
+                ]
+                + gguf_gfx90a_sources,
                 include_dirs=[
                     "vllm_gguf_plugin/csrc",
                     "vllm_gguf_plugin/csrc/gguf",
