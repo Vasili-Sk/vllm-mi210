@@ -4,16 +4,28 @@
 // Q361 — host adapter for the promoted IQ4_XS BF16-MFMA decode consumer.
 //
 // The device body is the accepted Q350 source, included here so that the kernel
-// definition and its launch live in one translation unit. The file was
-// reformatted to the repository's .clang-format (clang-format 21.1.2, the
-// pre-commit-pinned version, 0 violations) and one explanatory comment added.
-// No token that reaches codegen changed: the device assembly generated from
-// f118f6f0fbfbd4fc45ae5ce05e2b43f25fd1b27ade63a96b97acf0bb87b1478b is identical
-// to the assembly generated from the verified source
-// 77dc7f68586d582d22d7cbf01acb394c0b29f7887adbe7c5641df6ef368d4f20, after
-// normalizing the content-derived __hip_cuid symbol. If this file is edited
-// again, regenerate the device assembly and re-prove that equality before
-// updating this SHA.
+// definition and its launch live in one translation unit. Two edits have been
+// made to it, and each was proved not to touch the shipped kernel's machine
+// code:
+//   1. reformatted to the repository's .clang-format (clang-format 21.1.2, the
+//      pre-commit-pinned version) with one explanatory comment added;
+//   2. the six non-shipped Q350 arms removed — the 2x2 factorial controls
+//      (q350_ctrl, q350_p14, q350_p14wf), the negative control (q350_p14nc),
+//      and the two attribution controls (q350_wf2, q350_wf2n). They are the
+//      measurement apparatus of the Q350 study, not the product, and the engine
+//      launches only q350_wf.
+// In both cases the .text of q350_wf, extracted from a code object built from
+// the edited source, is byte-identical to the registered artifact
+// kernels/iq4_xs-bf16x4-q350.hsaco: 4,632 B, SHA-256
+// 1a8f059e2768ae37cad54d5c0ffd4aed3730e0dcd9f57caeaeedbb5b9d1b8a9f.
+// Source lineage:
+// 77dc7f68586d582d22d7cbf01acb394c0b29f7887adbe7c5641df6ef368d4f20 (verified,
+// 255 lines) ->
+// f118f6f0fbfbd4fc45ae5ce05e2b43f25fd1b27ade63a96b97acf0bb87b1478b (formatted,
+// 297 lines) ->
+// eb630d725c81a77e6a1edb142610d25c8524469649ef79586dc59242da92100c (arms
+// stripped, 273 lines). Any edit to that file must re-extract q350_wf's .text
+// and re-prove that equality before this SHA moves.
 #include "iq4xs_bf16_mfma.h"
 
 #include <torch/csrc/stable/ops.h>

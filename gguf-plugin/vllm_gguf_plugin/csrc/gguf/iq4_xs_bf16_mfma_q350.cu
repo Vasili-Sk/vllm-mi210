@@ -34,14 +34,19 @@
 // benign write-write race: no read-modify-write, dword-granular writes,
 // identical data. The workgroup barrier at the top of the kernel is gone.
 //
-// ARMS (all block 128, grid 64, 8 rows/workgroup, nbg 1 -- the lane-best
-// geometry):
-//   q350_ctrl    q341_ns8d verbatim, the in-process control
-//   q350_p14     perm = x^(x>>1)^(x>>4)
-//   q350_wf      per-wavefront full fill, no top barrier
-//   q350_p14wf   both
-//   q350_p14nc   NEGATIVE CONTROL: permuted READ against the UNPERMUTED table.
-//   Must change the answer.
+// SHIPPED ARM: `q350_wf` only. The Q350 study built this file as a 2x2
+// factorial (permuted index space x per-wavefront fill) with an in-process
+// control and a negative control, and the promoted result is the per-wavefront
+// fill with the top workgroup barrier removed and the index space unpermuted.
+// The other arms, the attribution controls, and the negative control are the
+// measurement apparatus, not the product: they live in the Q350 harness under
+// the evidence directory of the run that measured them, and they are not
+// compiled into the engine. `perm8` remains here because the lever's derivation
+// is the reason the shipped arm reads the table unpermuted.
+//
+// Provenance: the shipped kernel's .text is byte-identical to the registered
+// artifact kernels/iq4_xs-bf16x4-q350.hsaco. Any edit to this file must
+// re-prove that equality before the SHA-256 pin in iq4xs_bf16_mfma.cu moves.
 #include <hip/hip_runtime.h>
 #include <hip/hip_fp16.h>
 #include <stdint.h>
@@ -262,35 +267,7 @@ static __device__ __forceinline__ void body_nosplit_dist(const u8* weights,
     (void)nbg;                                                                \
   }
 
-DEF(q350_ctrl, 2, 5, 0, 0, 0)   // control = q341_ns8d verbatim
-DEF(q350_p14, 2, 5, 1, 0, 0)    // relabeled index space only
-DEF(q350_wf, 2, 5, 0, 1, 0)     // per-wavefront fill, top barrier removed
-DEF(q350_p14wf, 2, 5, 1, 1, 0)  // both
-DEF(q350_p14nc, 2, 5, 1, 0,
-    1)  // NEGATIVE CONTROL: permuted read, unpermuted table
-
-// ATTRIBUTION CONTROLS. Same per-wavefront fill as q350_wf, with the workgroup
-// barrier put back (q350_wf2) and left out (q350_wf2n). If wf2 lands on the
-// control, the whole q350_wf win is the barrier. If wf2 lands on wf, the win is
-// the fill shape and the barrier is free.
-#define DEF2(NAME, NWF, SUBS, PERM, KEEPBAR)                                 \
-  extern "C" __global__ __launch_bounds__(64 * NWF) void NAME(               \
-      const u8* weights, const u16* activation, u16* output,                 \
-      Bf16CodebookArg codebook, f32* part, u32* cnt, int nbg) {              \
-    __shared__ __align__(16) u32 lookup[256];                                \
-    const int lane = static_cast<int>(threadIdx.x) & 63;                     \
-    _Pragma("unroll") for (int k = 0; k < 4; ++k) {                          \
-      const int index = lane + 64 * k;                                       \
-      lookup[index] = static_cast<u32>(codebook.value[index & 15]) |         \
-                      (static_cast<u32>(codebook.value[index >> 4]) << 16);  \
-    }                                                                        \
-    if (KEEPBAR) __syncthreads();                                            \
-    body_nosplit_dist<NWF, SUBS, PERM>(weights, activation, output, lookup); \
-    (void)part;                                                              \
-    (void)cnt;                                                               \
-    (void)nbg;                                                               \
-  }
-
-DEF2(q350_wf2, 2, 5, 0, 1)  // per-wavefront fill, barrier KEPT
-DEF2(q350_wf2n, 2, 5, 0,
-     0)  // per-wavefront fill, barrier GONE (must equal q350_wf)
+// The one shipped arm. The macro keeps the exact body text the verified source
+// used, so the generated code is unchanged; PERM=0, WFILL=1, NC=0 fold away the
+// other arms' paths at compile time.
+DEF(q350_wf, 2, 5, 0, 1, 0)  // per-wavefront fill, top barrier removed
