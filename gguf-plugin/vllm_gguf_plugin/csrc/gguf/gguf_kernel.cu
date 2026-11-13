@@ -30,7 +30,7 @@ using torch::stable::accelerator::DeviceGuard;
 // controlled comparisons with the previous behavior.
 static inline bool gguf_fill_outputs_with_zero() {
   static const bool fill = []() {
-    const char *e = getenv("VLLM_GGUF_NO_REDUNDANT_ZEROS");
+    const char* e = getenv("VLLM_GGUF_NO_REDUNDANT_ZEROS");
     if (e == nullptr) e = getenv("VLLM_GSQ_NO_REDUNDANT_ZEROS");
     return e != nullptr && atoi(e) == 0;
   }();
@@ -396,11 +396,10 @@ Tensor ggml_moe_a8(Tensor X,  // input
   int64_t padded = (col + 512 - 1) / 512 * 512;
   const int32_t device_idx = X.get_device_index();
   const DeviceGuard device_guard(device_idx);
-  Tensor Y = gguf_fill_outputs_with_zero()
-                 ? torch::stable::new_zeros(
-                       W, {tokens * top_k, row}, X.scalar_type())
-                 : torch::stable::new_empty(
-                       W, {tokens * top_k, row}, X.scalar_type());
+  Tensor Y =
+      gguf_fill_outputs_with_zero()
+          ? torch::stable::new_zeros(W, {tokens * top_k, row}, X.scalar_type())
+          : torch::stable::new_empty(W, {tokens * top_k, row}, X.scalar_type());
   cudaStream_t stream = get_current_cuda_stream(device_idx);
   Tensor quant_X =
       torch::stable::new_empty(W, {tokens, padded / 32 * 9}, ScalarType::Int);
