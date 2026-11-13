@@ -79,7 +79,23 @@ export VLLM_GGUF_PLE_SAMPLE_LOOKUPS=1024
 # this runtime ignores it. VLLM_DEEP_GEMM_WARMUP=skip is honored here.
 export VLLM_SKIP_EXECUTION_WARMUP=${VLLM_SKIP_EXECUTION_WARMUP:-0}
 export VLLM_DEEP_GEMM_WARMUP=${VLLM_DEEP_GEMM_WARMUP:-relax}
-COMPILATION_CONFIG=${COMPILATION_CONFIG:-'{"mode":3,"cudagraph_mode":"FULL_DECODE_ONLY","cudagraph_capture_sizes":[1],"cudagraph_num_of_warmups":1}'}
+# The encoder-decoder/Mamba cache check couples the two: a hybrid Mamba model
+# needs one cache block per decode sequence, so max_num_seqs cannot exceed
+# num_gpu_blocks_override (16) or the engine refuses to capture (compilation.py
+# "exceeds available Mamba cache blocks"). 16 keeps the KV pin and the capacity
+# in step; the benchmark serves one request at a time either way.
+# FULL_DECODE_ONLY, not the -O2 default FULL_AND_PIECEWISE: the fused Qwen3.8
+# router/shared gate rejects any configured mode except NONE or FULL_DECODE_ONLY
+# (native_router_shared_gate.py:74-77), so FULL_AND_PIECEWISE costs ~18% of
+# decode and buys nothing for prefill. Measured on this tree: 42.66 tok/s with
+# this config, 36.10 with FULL_AND_PIECEWISE, 36.06 with the gate forced off;
+# prefill is 1050 tok/s in all three arms.
+# Only the capture size is pinned: one shape (M=1) is graphed, everything else
+# runs eager with its real row count, so no batch is padded up to a graph shape.
+# mode and cudagraph_mode fall back to the -O2 defaults (VLLM_COMPILE,
+# FULL_AND_PIECEWISE). cudagraph_num_of_warmups is forced to 1 by the engine
+# whenever eager mode is off (vllm/config/vllm.py), so it is not set here.
+COMPILATION_CONFIG=${COMPILATION_CONFIG:-'{"cudagraph_mode":"FULL_DECODE_ONLY","cudagraph_capture_sizes":[1]}'}
 export COMPILATION_CONFIG
 export LD_LIBRARY_PATH="$VENV/lib/python3.12/site-packages/torch/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 export PYTHONPYCACHEPREFIX="$SCRATCH/pycache"
@@ -105,8 +121,7 @@ setsid "$VENV/bin/python" -m vllm.entrypoints.openai.api_server \
   --reasoning-parser qwen3 \
   --no-enable-prefix-caching \
   --max-model-len 4096 \
-  --max-num-seqs 1 \
-  --max-num-batched-tokens 2048 \
+  --max-num-seqs 16 \
   --gpu-memory-utilization 0.90 \
   --num-gpu-blocks-override 16 \
   --compilation-config "$COMPILATION_CONFIG" \
