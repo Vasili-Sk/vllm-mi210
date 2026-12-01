@@ -14,6 +14,7 @@ import gguf
 import numpy as np
 import torch
 
+from .iq4nl import IQ4NL_LAYOUT_PLANES, iq4nl_layout
 from .load_options import GGUFLoadOptions
 from .mmap_gpu import MmapGPUCopier, _memory_guard
 from .quantization.params import _materialize_gguf_moe_param
@@ -145,6 +146,8 @@ class GGUFExpertMmapLoader:
         )
         if q2_0_weight_layout(param.data) == Q2_LAYOUT_PLANES:
             raise ValueError("mmap_gpu cannot reload plane-repacked storage")
+        if iq4nl_layout(param.data) == IQ4NL_LAYOUT_PLANES:
+            raise ValueError("mmap_gpu cannot reload IQ4_NL plane-repacked storage")
         dst = param.data
         if role != "down":
             dst = dst.narrow(1, 0 if role == "gate" else shape[1], shape[1])

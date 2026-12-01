@@ -13,6 +13,7 @@ from vllm.model_executor.layers.linear import ReplicatedLinear
 from vllm.model_executor.layers.vocab_parallel_embedding import VocabParallelEmbedding
 from vllm.model_executor.parameter import BasevLLMParameter
 
+from ..iq4nl import IQ4NL_LAYOUT_PLANES, iq4nl_layout
 from ..triton.fused_moe.utils import Q2_LAYOUT_PLANES, q2_0_weight_layout
 
 
@@ -280,6 +281,11 @@ def _gguf_moe_weight_loader(
         raise RuntimeError(
             "refusing to load GGUF MoE weights into a slab already repacked "
             "into aligned Q2_0 planes"
+        )
+    if iq4nl_layout(data) == IQ4NL_LAYOUT_PLANES:
+        raise RuntimeError(
+            "refusing to load GGUF MoE weights into a slab already repacked "
+            "into IQ4_NL x16 planes"
         )
     return base_weight_loader(
         param,

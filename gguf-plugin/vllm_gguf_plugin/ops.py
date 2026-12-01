@@ -3,12 +3,14 @@
 
 import torch
 
+from .iq4nl import IQ4NL_LAYOUT_PLANES, iq4nl_layout
 from .settings import boolean_setting, q6_k_prefill_mfma
 from .triton.dequantize.interface import ggml_dequantize_triton
 from .triton.fused_moe.interface import ggml_moe_a8_triton
 from .triton.fused_moe.utils import (
     Q2_LAYOUT_INTERLEAVED,
     get_triton_moe_block_m,
+    iq4nl_planes_w2_prefill_enabled,
     require_q2_0_layout,
 )
 from .triton.gemm.interface import ggml_mul_mat_a8_triton
@@ -263,7 +265,12 @@ def ggml_moe_a8(
     top_k: int,
     tokens: int,
 ) -> torch.Tensor:
-    if _cuda_gemm_kernel_available("ggml_moe_a8", quant_type):
+    # The native grouped kernel expands the 18-byte interleaved IQ4_NL block, so
+    # a Q486 plane slab must fall through to the Triton path, whose IQ4_NL
+    # consumer has a plane reader.
+    if _cuda_gemm_kernel_available("ggml_moe_a8", quant_type) and not (
+        int(quant_type) == GGML_TYPE_IQ4_NL and iq4nl_layout(W) == IQ4NL_LAYOUT_PLANES
+    ):
         if int(quant_type) == GGML_TYPE_Q2_0:
             require_q2_0_layout(
                 W, Q2_LAYOUT_INTERLEAVED, "ggml_moe_a8 native grouped kernel"
@@ -301,7 +308,12 @@ def ggml_moe_a8_vec(
     row: int,
     tokens: int,
 ) -> torch.Tensor:
-    if _cuda_kernel_available("ggml_moe_a8_vec", quant_type):
+    # The native vector kernel reads the interleaved 18-byte IQ4_NL block, so a
+    # Q486 plane slab must fall through to the Triton path, whose IQ4_NL
+    # consumer has a plane reader.
+    if _cuda_kernel_available("ggml_moe_a8_vec", quant_type) and not (
+        int(quant_type) == GGML_TYPE_IQ4_NL and iq4nl_layout(W) == IQ4NL_LAYOUT_PLANES
+    ):
         if int(quant_type) == GGML_TYPE_Q2_0:
             # The native Q2_0 vector kernel expands the 18-byte interleaved
             # block in registers. It cannot read aligned planes.
@@ -361,6 +373,14 @@ def ggml_moe_get_block_size(
     row: int | None = None,
     top_k: int | None = None,
 ) -> int:
+    if int(quant_type) == GGML_TYPE_IQ4_NL and iq4nl_planes_w2_prefill_enabled(
+        X, W, row, top_k, tokens
+    ):
+        # The native grouped kernel will not run on this slab, so the native
+        # block size must not be used to align it.
+        return get_triton_moe_block_m(
+            quant_type, tokens, X=X, W=W, row=row, top_k=top_k
+        )
     if _cuda_gemm_kernel_available("ggml_moe_get_block_size", quant_type):
         return torch.ops._C_gguf.ggml_moe_get_block_size(quant_type)
     return get_triton_moe_block_m(quant_type, tokens, X=X, W=W, row=row, top_k=top_k)

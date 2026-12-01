@@ -22,6 +22,7 @@ from vllm.model_executor.utils import set_weight_attrs
 from vllm.utils.torch_utils import direct_register_custom_op
 
 from .. import iq4nl, ops
+from ..iq4nl import IQ4NL_LAYOUT_INTERLEAVED
 from ..triton.fused_moe.interface import (
     TRITON_MOE_SUPPORTED_TYPES,
 )
@@ -29,7 +30,7 @@ from ..triton.fused_moe.utils import (
     Q2_LAYOUT_INTERLEAVED,
     require_q2_0_layout,
 )
-from ..triton.gemm.utils import GGML_TYPE_Q2_0
+from ..triton.gemm.utils import GGML_TYPE_IQ4_NL, GGML_TYPE_Q2_0
 from .params import (
     GGUFUninitializedWeightParameter,
     GGUFUninitializedWeightTypeParameter,
@@ -154,6 +155,11 @@ def _fused_moe_gguf(
             if int(wtype) == GGML_TYPE_Q2_0:
                 require_q2_0_layout(
                     wtensor, Q2_LAYOUT_INTERLEAVED, "GGUF MoE dequantize fallback"
+                )
+            if int(wtype) == GGML_TYPE_IQ4_NL:
+                # The slow path dequantizes the interleaved 18-byte block.
+                iq4nl.require_iq4nl_layout(
+                    wtensor, IQ4NL_LAYOUT_INTERLEAVED, "GGUF MoE dequantize fallback"
                 )
 
         logger.warning_once(

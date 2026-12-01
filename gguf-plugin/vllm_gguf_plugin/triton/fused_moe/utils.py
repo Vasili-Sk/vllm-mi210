@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 from __future__ import annotations
 
@@ -11,12 +12,12 @@ from ...settings import (
     iq2_s_prefill_mfma,
     iq3_s_prefill_mfma,
     iq3_xxs_prefill_mfma,
+    iq4_nl_w2_prefill_f1,
     iq4_nl_w2_prefill_mfma,
     iq4_xs_prefill_mfma,
     prefill_w2_block_m,
     q2_0_w2_packed,
 )
-from ..platform import is_gfx90a_tensor
 from ..gemm.utils import (
     BLOCK_BYTES_BY_TYPE,
     BLOCK_QK_BY_TYPE,
@@ -45,6 +46,7 @@ from ..gemm.utils import (
     TRITON_NUM_WARPS,
     TRITON_SUPPORTED_ACTIVATION_DTYPES,
 )
+from ..platform import is_gfx90a_tensor
 
 TRITON_FUSED_MOE_SUPPORTED_TYPES = frozenset(
     {
@@ -120,9 +122,7 @@ def q2_0_weight_layout(weight: torch.Tensor) -> str:
     return getattr(weight, Q2_LAYOUT_ATTR, Q2_LAYOUT_INTERLEAVED)
 
 
-def require_q2_0_layout(
-    weight: torch.Tensor, layout: str, consumer: str
-) -> None:
+def require_q2_0_layout(weight: torch.Tensor, layout: str, consumer: str) -> None:
     """Fail loudly when a Q2_0 slab is not in the layout a consumer reads."""
     found = q2_0_weight_layout(weight)
     if found != layout:
@@ -176,8 +176,15 @@ def iq2_s_prefill_mfma_enabled(
     tokens: int | None,
 ) -> bool:
     return _canonical_prefill_mfma_enabled(
-        iq2_s_prefill_mfma(), X, W, row, top_k, tokens,
-        input_width=2560, output_rows=1280, packed_width=820,
+        iq2_s_prefill_mfma(),
+        X,
+        W,
+        row,
+        top_k,
+        tokens,
+        input_width=2560,
+        output_rows=1280,
+        packed_width=820,
         required_top_k=10,
     )
 
@@ -190,8 +197,15 @@ def iq3_xxs_prefill_mfma_enabled(
     tokens: int | None,
 ) -> bool:
     return _canonical_prefill_mfma_enabled(
-        iq3_xxs_prefill_mfma(), X, W, row, top_k, tokens,
-        input_width=2560, output_rows=1280, packed_width=980,
+        iq3_xxs_prefill_mfma(),
+        X,
+        W,
+        row,
+        top_k,
+        tokens,
+        input_width=2560,
+        output_rows=1280,
+        packed_width=980,
         required_top_k=10,
     )
 
@@ -204,8 +218,15 @@ def iq3_s_prefill_mfma_enabled(
     tokens: int | None,
 ) -> bool:
     return _canonical_prefill_mfma_enabled(
-        iq3_s_prefill_mfma(), X, W, row, top_k, tokens,
-        input_width=2560, output_rows=1280, packed_width=1100,
+        iq3_s_prefill_mfma(),
+        X,
+        W,
+        row,
+        top_k,
+        tokens,
+        input_width=2560,
+        output_rows=1280,
+        packed_width=1100,
         required_top_k=10,
     )
 
@@ -218,8 +239,15 @@ def iq4_xs_prefill_mfma_enabled(
     tokens: int | None,
 ) -> bool:
     return _canonical_prefill_mfma_enabled(
-        iq4_xs_prefill_mfma(), X, W, row, top_k, tokens,
-        input_width=2560, output_rows=1280, packed_width=1360,
+        iq4_xs_prefill_mfma(),
+        X,
+        W,
+        row,
+        top_k,
+        tokens,
+        input_width=2560,
+        output_rows=1280,
+        packed_width=1360,
         required_top_k=10,
     )
 
@@ -232,8 +260,15 @@ def iq4_nl_w2_prefill_enabled(
     tokens: int | None,
 ) -> bool:
     return _canonical_prefill_mfma_enabled(
-        iq4_nl_w2_prefill_mfma(), X, W, row, top_k, tokens,
-        input_width=640, output_rows=2560, packed_width=360,
+        iq4_nl_w2_prefill_mfma(),
+        X,
+        W,
+        row,
+        top_k,
+        tokens,
+        input_width=640,
+        output_rows=2560,
+        packed_width=360,
         required_top_k=1,
     )
 
@@ -283,6 +318,76 @@ def q2_0_w2_packed_prefill_enabled(
     )
 
 
+# x16 plane consumer: the tuned prefill tile carried over from the Q495 plane
+# measurement (3,369.7 us against 7,079.4 us for the native interleaved grouped
+# kernel on the real 20,480-routed-row geometry, 2.10x, bit-exact). I500
+# re-measures this tile for the x16 addressing before any default claim.
+IQ4NL_PLANES_PREFILL_BLOCK_M = 64
+
+
+def iq4nl_planes_w2_prefill_enabled(
+    X: torch.Tensor | None,
+    W: torch.Tensor | None,
+    row: int | None,
+    top_k: int | None,
+    tokens: int | None,
+) -> bool:
+    """True when W is a routed IQ4_NL slab stored in the x16 planes and the
+    call is a prefill-shaped W2 grouped MoE."""
+    if None in (X, W, row, top_k, tokens) or int(top_k) != 1:
+        return False
+    if int(row) != 2560 or int(tokens) <= 64:
+        return False
+    if W.dim() != 3 or int(W.shape[0]) != 512:
+        return False
+    from ...iq4nl import IQ4NL_LAYOUT_PLANES, iq4nl_layout
+
+    return iq4nl_layout(W) == IQ4NL_LAYOUT_PLANES
+
+
+# I501 arm tile: the Q520 round-2 winner F1 (BLOCK_M=64, BLOCK_N=256,
+# BLOCK_K_BLOCKS=1, 4 warps, 1 stage), verified by VQ524. The aligner and the
+# consumer must agree on BLOCK_M, so this is read through
+# get_triton_moe_block_m, never hardcoded at a call site.
+IQ4NL_PLANES_PREFILL_F1_BLOCK_M = 64
+
+
+def iq4nl_planes_w2_prefill_f1_enabled(
+    X: torch.Tensor | None,
+    W: torch.Tensor | None,
+    row: int | None,
+    top_k: int | None,
+    tokens: int | None,
+) -> bool:
+    """True when the served W2 prefill contract holds and the F1 arm is enabled.
+
+    The gate is the x16 plane prefill gate plus the exact served W2 geometry: one
+    route per token, 2,560 output rows, 640 input columns, and the routed
+    512-expert plane slab at its native packed width. Anything else keeps the
+    integrated P0b plane reader.
+    """
+    if not iq4_nl_w2_prefill_f1():
+        return False
+    if not iq4nl_planes_w2_prefill_enabled(X, W, row, top_k, tokens):
+        return False
+    if X.dtype != torch.bfloat16 or W.dtype != torch.uint8:
+        # VQ548 finding N2: the F1 arm was verified only on bf16 activations and
+        # u8 plane bytes. The scale path casts to the activation dtype, so any
+        # other dtype is unverified arithmetic; keep it on the P0b reader.
+        return False
+    if int(X.shape[1]) != 640:
+        return False
+    if int(X.shape[0]) != int(tokens):
+        return False
+    if tuple(W.shape) != (512, 2560, 360):
+        return False
+    if not X.is_contiguous() or not W.is_contiguous():
+        return False
+    if X.data_ptr() % 16 != 0 or W.data_ptr() % 16 != 0:
+        return False
+    return is_gfx90a_tensor(X)
+
+
 def get_triton_moe_block_m(
     quant_type: int,
     tokens: int | None = None,
@@ -293,6 +398,15 @@ def get_triton_moe_block_m(
     top_k: int | None = None,
 ) -> int:
     quant_type = int(quant_type)
+    if quant_type == GGML_TYPE_IQ4_NL and iq4nl_planes_w2_prefill_enabled(
+        X, W, row, top_k, tokens
+    ):
+        # The x16 plane consumer's tuned prefill tile. The aligner and the
+        # consumer must agree, so this is the single source of truth for both.
+        # I501: the F1 arm tile is the same BLOCK_M, so one value serves both
+        # plane readers; a F1 geometry change must be made here, not at a call
+        # site.
+        return IQ4NL_PLANES_PREFILL_BLOCK_M
     if quant_type == GGML_TYPE_Q2_0 and q2_0_w2_packed_prefill_enabled(
         X, W, row, top_k, tokens
     ):
@@ -528,9 +642,7 @@ def run_triton_fused_moe_kernel(
         strict_metadata,
     )
 
-    out = moe_output_buffer(
-        (num_valid_tokens, row), X.dtype, X.device
-    )
+    out = moe_output_buffer((num_valid_tokens, row), X.dtype, X.device)
 
     # Device-side guard: every kernel skips blocks at or beyond
     # num_tokens_post_padded before loading sorted/expert metadata, so

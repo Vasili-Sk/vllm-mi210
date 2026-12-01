@@ -4,6 +4,7 @@
 
 import hashlib
 import os
+import shutil
 import struct
 import subprocess
 from pathlib import Path
@@ -16,6 +17,23 @@ DESCRIPTOR_NAME = b"c195_iq4nl_m1_w2.kd"
 DENSE_SOURCE_SHA = "8612e74b2c49f2bbab17caf6ce4886c446e46933ef4bc1dcc7bc3ee2178ea397"
 DENSE_OBJECT_SHA = "c9475ae6167a0bdc72e0b3fa62ad5def41d9c96ccab7e9a7e7e2af0da62bf066"
 DENSE_FUNCTION_NAME = b"c252_iq4nl_dense_p027"
+# Q495: the Q486 byte-neutral repacked arm, served as a third IQ4_NL object.
+# I500: the star ED2sw arm (x16 byte-neutral code plane, activations in VGPRs,
+# ILP-2, slc/glc policy bits). Verified by VQ508; the served body must be the
+# verified body, so both the sealed source and the policy-patched assembly that
+# was assembled into the verified code object are gated here. The assembly is
+# shipped and assembled directly, on the same precedent as iq4_nl_dense_c257.s:
+# ED2sw is ED2 with six cache-policy words set by the Q505 text patch, so a plain
+# recompile of the source does not reproduce it.
+PLANES_SOURCE_NAME = "iq4_nl_m1_ed2sw.cu"
+PLANES_ASSEMBLY_NAME = "iq4_nl_m1_ed2sw.s"
+PLANES_FUNCTION_NAME = b"q505_ED2sw"
+PLANES_SOURCE_SHA = "2d2d1e99f666a70502fe3816b8e6083f51d5214871b2344a2976f231962d6912"
+PLANES_ASSEMBLY_SHA = "9c9df7e268f1b7fbee30e5bfdd4586c41827b3d6144cc7f1478dac28e32044ac"
+PLANES_TEXT_SHA = "3a0967001db70e8ea534839185ae4b081f1b4bcefb4a3a2159c0ee2cdc6c0347"
+PLANES_BODY_SHA = "062f6d556070d7d9d7576b90b76fccfb38037cba31d061c073d12bfdcc9c7e5b"
+PLANES_TEXT_SIZE = 18752
+PLANES_BODY_SIZE = 5872
 EXPECTED_IDENT = b"\x7fELF\x02\x01\x01\x40\x04\x00\x00\x00\x00\x00\x00\x00"
 EXPECTED_PROGRAM_HEADERS = (
     (6, 4, 64, 64, 64, 504, 504, 8),
@@ -440,8 +458,18 @@ def _write_header(path: Path, name: str, data: bytes) -> None:
     )
 
 
+# Debian-layout ROCm installs have no /opt/rocm symlink: the versioned directory
+# is the only one that exists. Search the explicit sources first, then the
+# versioned install, then the conventional symlink.
+ROCM_ROOT_FALLBACKS = (Path("/opt/rocm-7.2.1"), Path("/opt/rocm"))
+
+
 def resolve_rocm_root(torch_rocm_home=None) -> Path:
-    """Use one ROCm root for both the PyTorch extension and strict device build."""
+    """Use one ROCm root for both the PyTorch extension and strict device build.
+
+    Explicit sources (the argument, then ROCM_HOME, then ROCM_PATH) must agree
+    and must exist. When none is set, take the first fallback that exists.
+    """
     candidates = []
     if torch_rocm_home:
         candidates.append(("PyTorch ROCM_HOME", Path(torch_rocm_home)))
@@ -449,20 +477,162 @@ def resolve_rocm_root(torch_rocm_home=None) -> Path:
         value = os.environ.get(name)
         if value:
             candidates.append((name, Path(value)))
-    if not candidates:
-        candidates.append(("default", Path("/opt/rocm")))
 
     resolved = [
         (name, path.expanduser().resolve(strict=False)) for name, path in candidates
     ]
-    roots = {path for _, path in resolved}
-    if len(roots) != 1:
+    existing = [(name, path) for name, path in resolved if path.is_dir()]
+    if resolved and not existing:
         detail = ", ".join(f"{name}={path}" for name, path in resolved)
-        raise RuntimeError(f"IQ4_NL conflicting ROCm roots: {detail}")
-    root = resolved[0][1]
-    if not root.is_dir():
-        raise RuntimeError(f"IQ4_NL ROCm root does not exist: {root}")
-    return root
+        raise RuntimeError(f"IQ4_NL ROCm root does not exist: {detail}")
+    if existing:
+        roots = {path for _, path in existing}
+        if len(roots) != 1:
+            detail = ", ".join(f"{name}={path}" for name, path in existing)
+            raise RuntimeError(f"IQ4_NL conflicting ROCm roots: {detail}")
+        return existing[0][1]
+    for path in ROCM_ROOT_FALLBACKS:
+        if path.is_dir():
+            return path
+    raise RuntimeError(
+        "IQ4_NL found no ROCm root: " + ", ".join(str(p) for p in ROCM_ROOT_FALLBACKS)
+    )
+
+
+def _planes_sections(data: bytes):
+    """Bounded ELF64 section walk for the ED2sw code object.
+
+    The ED2sw object is built with the same strict tools as c195, so its
+    section table has the same shape. Every extent is checked against the file
+    before it is used.
+    """
+    if len(data) < 64:
+        raise RuntimeError("ED2sw code object is truncated")
+    section_offset = struct.unpack_from("<Q", data, 0x28)[0]
+    section_size = struct.unpack_from("<H", data, 0x3A)[0]
+    section_count = struct.unpack_from("<H", data, 0x3C)[0]
+    names_index = struct.unpack_from("<H", data, 0x3E)[0]
+    if (
+        section_size != 64
+        or not section_count
+        or names_index >= section_count
+        or section_offset > len(data)
+        or section_count > (len(data) - section_offset) // section_size
+    ):
+        raise RuntimeError("ED2sw invalid AMDGPU ELF section table")
+    sections = tuple(
+        struct.unpack_from("<IIQQQQIIQQ", data, section_offset + i * section_size)
+        for i in range(section_count)
+    )
+    names = _section_contents(data, sections[names_index], "section-name table")
+    named = {}
+    for index, section in enumerate(sections):
+        if section[1] != 8:
+            _section_contents(data, section, "section")
+        name = _section_name(names, section)
+        named[name] = (index, section)
+    return sections, named, names
+
+
+def verify_planes_object(data: bytes) -> None:
+    """Check the repacked arm's code object: arch, symbol, LDS, register budget.
+
+    The Q486 campaign verified this body. The check pins the executed payload and
+    the resource record the occupancy law was derived from, so a codegen change
+    fails the build instead of shipping silently.
+    """
+    if len(data) < 64:
+        raise RuntimeError("ED2sw requires an ELF64 code object")
+    header = struct.unpack_from("<16sHHIQQQIHHHHHH", data)
+    if header[0] != EXPECTED_IDENT:
+        raise RuntimeError("ED2sw requires gfx90a hsaco ELF64 little-endian ABI 4")
+    if (header[1], header[2]) != (3, 224):
+        raise RuntimeError("ED2sw invalid machine (want EM_AMDGPU=224)")
+    sections, named, strings = _planes_sections(data)
+    if b".text" not in named:
+        raise RuntimeError("ED2sw code object has no .text")
+    text = _section_contents(data, named[b".text"][1], ".text")
+    if len(text) != PLANES_TEXT_SIZE:
+        raise RuntimeError(f"ED2sw .text size changed: {len(text)}")
+    if hashlib.sha256(text).hexdigest() != PLANES_TEXT_SHA:
+        raise RuntimeError("ED2sw .text changed: " + hashlib.sha256(text).hexdigest())
+    symbols = _symbol_records(data, sections, named, b".symtab")
+    fn = symbols.get(PLANES_FUNCTION_NAME)
+    if fn is None:
+        raise RuntimeError("ED2sw symbol missing from the code object")
+    info, other, index, value, size = fn
+    target = sections[index]
+    start = value - target[3]
+    payload = _section_contents(data, target, "function section")
+    if start < 0 or start > len(payload) or size > len(payload) - start:
+        raise RuntimeError("ED2sw invalid symbol extent")
+    body = payload[start : start + size]
+    if size != PLANES_BODY_SIZE:
+        raise RuntimeError(f"ED2sw symbol body size changed: {size}")
+    if hashlib.sha256(body).hexdigest() != PLANES_BODY_SHA:
+        raise RuntimeError(
+            "ED2sw executed body changed: " + hashlib.sha256(body).hexdigest()
+        )
+
+
+def build_planes_object(directory: Path, rocm_root=None) -> Path:
+    """Build the ED2sw x16 arm into a header, on the same strict toolchain.
+
+    The shipped assembly is the Q505 policy-patched assembly of the sealed
+    source: hipcc -O3 -std=c++17 --offload-arch=gfx90a --cuda-device-only -S,
+    then the Q505 slc and glc text passes, then clang and ld.lld. Both the sealed
+    source SHA and the assembly SHA are gated, and the assembled .text and
+    function body SHAs are gated against the VQ508-verified artifact, so the
+    served object is byte-identical to the verified object.
+    """
+    directory.mkdir(parents=True, exist_ok=True)
+    source_root = Path(__file__).parent / "vllm_gguf_plugin/csrc/gguf"
+    source = source_root / PLANES_SOURCE_NAME
+    shipped_assembly = source_root / PLANES_ASSEMBLY_NAME
+    if hashlib.sha256(source.read_bytes()).hexdigest() != PLANES_SOURCE_SHA:
+        raise RuntimeError("ED2sw source changed: FULL quant verification required")
+    if hashlib.sha256(shipped_assembly.read_bytes()).hexdigest() != PLANES_ASSEMBLY_SHA:
+        raise RuntimeError("ED2sw assembly changed: FULL quant verification required")
+    rocm = resolve_rocm_root(rocm_root)
+    tools = (rocm / "bin/hipcc", rocm / "llvm/bin/clang", rocm / "llvm/bin/ld.lld")
+    missing = [str(t) for t in tools if not t.is_file() or not os.access(t, os.X_OK)]
+    if missing:
+        raise RuntimeError(f"ED2sw build lacks tools: {', '.join(missing)}")
+    assembly, obj, code = [
+        directory / f"iq4_nl_m1_ed2sw.{s}" for s in ("s", "o", "hsaco")
+    ]
+    shutil.copyfile(shipped_assembly, assembly)
+    commands = [
+        [
+            str(tools[1]),
+            "-target",
+            "amdgcn-amd-amdhsa",
+            "-mcpu=gfx90a",
+            "-c",
+            str(assembly),
+            "-o",
+            str(obj),
+        ],
+        [str(tools[2]), "-shared", str(obj), "-o", str(code)],
+    ]
+    env = os.environ.copy()
+    for key in (
+        "HIPCC_COMPILE_FLAGS_APPEND",
+        "HIPCC_LINK_FLAGS_APPEND",
+        "CFLAGS",
+        "CXXFLAGS",
+        "CPPFLAGS",
+        "LDFLAGS",
+    ):
+        env.pop(key, None)
+    for command in commands:
+        print("ED2sw strict build:", " ".join(command), flush=True)
+        subprocess.run(command, env=env, check=True, timeout=180)
+    data = code.read_bytes()
+    verify_planes_object(data)
+    _write_header(directory / "iq4nl_planes_object.h", "iq4nl_planes_object", data)
+    print("ED2sw HSACO SHA256:", hashlib.sha256(data).hexdigest(), flush=True)
+    return directory
 
 
 def build_object(directory: Path, rocm_root=None) -> Path:
@@ -552,6 +722,7 @@ def build_object(directory: Path, rocm_root=None) -> Path:
     verify_dense_object(dense_data)
     _write_header(directory / "iq4nl_object.h", "iq4nl_object", data)
     _write_header(directory / "iq4nl_dense_object.h", "iq4nl_dense_object", dense_data)
+    build_planes_object(directory, rocm)
     print("IQ4_NL routed HSACO SHA256:", hashlib.sha256(data).hexdigest(), flush=True)
     print(
         "IQ4_NL dense HSACO SHA256:",

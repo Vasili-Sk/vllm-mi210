@@ -190,6 +190,18 @@ def iq4_nl_w2_prefill_mfma() -> bool:
     return _PREFILL_SETTINGS.iq4_nl_w2
 
 
+# I501: the F1 fat-N plane reader for the served IQ4_NL routed-MoE W2 prefill
+# call. Default ON (I503): the star arm R961 (-19.4 pct per launch vs P0b, -55.7
+# pct vs the shipped interleaved reader; I502 served +8.815 pct prefill). Set 0
+# to keep the P0b 64x128 plane reader. The value is read once at import, so an
+# invalid value raises ValueError before any weight is touched.
+_IQ4NL_W2_PREFILL_F1 = boolean_setting("VLLM_GGUF_IQ4NL_W2_PREFILL_F1", True)
+
+
+def iq4_nl_w2_prefill_f1() -> bool:
+    return _IQ4NL_W2_PREFILL_F1
+
+
 # The Q8_0 shared-expert gate fusion is on by default: the promoted arm is
 # bit-exact at the op level, graph-safe, and removes one launch per decode step on
 # the served Q8_0 shared-expert layer. Set 0 for the two-launch shared-expert path.
