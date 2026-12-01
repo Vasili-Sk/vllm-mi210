@@ -21,10 +21,27 @@
 # Author-machine helpers (~/scratch/env.sh, ~/mi210_lock) are NOT required.
 #
 # Usage: scripts/setup-cdna2.sh [--venv PATH] [--base-venv PATH] [--rocm PATH]
-#                               [--skip-deps] [--jobs N]
-# Proxy note: pip here UNSETS *_proxy (direct + mirror works better on the
-# target network). Override with KEEP_PROXY=1.
+#                               [--skip-deps] [--jobs N] [--fake-deps]
+#   --fake-deps  TEST MODE: no dependency downloads. Copies the reference venv
+#                at REF_VENV (default ~/venvs/vllm-cdna2-base) as the deps.
+# Proxy note: pip here UNSETS *_proxy. Override with KEEP_PROXY=1.
 set -euo pipefail
+
+REF_VENV=${REF_VENV:-$HOME/venvs/vllm-cdna2-base}
+FAKE_DEPS=0
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --venv)      VENV=$2; shift 2 ;;
+    --base-venv) VENV=$2; SKIP_DEPS=1; shift 2 ;;
+    --fake-deps) FAKE_DEPS=1; shift ;;
+    --rocm)      ROCM=$2; shift 2 ;;
+    --jobs)      JOBS=$2; shift 2 ;;
+    --skip-deps) SKIP_DEPS=1; shift ;;
+    -h|--help)   sed -n '2,28p' "$0"; exit 0 ;;
+    *) echo "Unknown argument: $1 (see --help)" >&2; exit 2 ;;
+  esac
+done
 
 ROOT=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
 VENV=${VENV:-$HOME/venvs/vllm-cdna2}
@@ -49,6 +66,20 @@ log()  { printf '\n\033[1;32m==> %s\033[0m\n' "$*"; }
 warn() { printf '\033[1;33mWARNING: %s\033[0m\n' "$*" >&2; }
 die()  { printf '\033[1;31mSTOP: %s\033[0m\n' "$*" >&2; exit 1; }
 
+# hipcc (via its clang++ wrapper) does NOT honour TMPDIR for its own scratch
+# files: point TMP too. A TMPDIR-only setting fails with "unable to make
+# temporary file" (caught in the end-to-end test).
+export TMP="${TMP:-${TMPDIR:-/tmp}}"
+
+cleanup_pip_env() {
+  # remove stale copies that shadow an editable install of this tree
+  local site site2
+  site=$("$VENV/bin/python" -c "import sysconfig; print(sysconfig.get_paths()['purelib'])" 2>/dev/null) || return 0
+  if [[ -n "$site" && -e "$site/vllm_gguf_plugin" && -e "$site/__editable__.vllm_gguf_plugin-0.0.5.pth" ]]; then
+    rm -rf "$site/vllm_gguf_plugin"
+  fi
+}
+
 pip_run() {
   if [[ "${KEEP_PROXY:-0}" == 1 ]]; then "$@"
   else env -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY \
@@ -56,8 +87,22 @@ pip_run() {
   fi
 }
 
-# ------------------------------------------------------------- 1 preflight
-log "step 1/7 preflight"
+# ------------------------------------------------------------------ 2 venv
+log "step 2/7 venv"
+if [[ -x "$VENV/bin/python" ]]; then
+  printf 'reusing existing venv\n'
+elif (( FAKE_DEPS )); then
+  [[ -x "$REF_VENV/bin/python" ]] || die "--fake-deps needs a reference venv at $REF_VENV (or set REF_VENV)"
+  if [[ "$REF_VENV" != "$VENV" ]]; then
+    printf 'TEST MODE: copying reference venv %s -> %s (no downloads)\n' "$REF_VENV" "$VENV"
+    mkdir -p "$(dirname "$VENV")"
+    cp -a --reflink=auto "$REF_VENV" "$VENV" || die "venv copy failed"
+  else
+    printf 'TEST MODE in place: VENV == REF_VENV, nothing copied\n'
+  fi
+else
+  python3.12 -m venv "$VENV" || die "venv creation failed"
+fi
 command -v python3.12 >/dev/null || die "python3.12 not found (this engine is built on 3.12)"
 [[ -d "$ROCM" ]] || die "ROCm not found at $ROCM; pass --rocm /opt/rocm-<ver>"
 grep -q "7\.2" "$ROCM/.info/version" 2>/dev/null || warn "ROCm at $ROCM is not 7.2.x (verified stack: 7.2.1)"
@@ -71,19 +116,16 @@ free_gb=$(df -BG --output=avail "$HOME" | tail -1 | tr -dc '0-9')
 (( free_gb >= 25 )) || die "only ${free_gb} GB free in \$HOME; need ~25 GB"
 printf 'repo %s (%s)\nvenv %s\nrocm %s\n' "$ROOT" "$(git -C "$ROOT" rev-parse --short HEAD 2>/dev/null || echo no-git)" "$VENV" "$ROCM"
 
-# ------------------------------------------------------------------ 2 venv
-log "step 2/7 venv"
-if [[ -x "$VENV/bin/python" ]]; then
-  printf 'reusing existing venv\n'
-else
-  python3.12 -m venv "$VENV" || die "venv creation failed"
-fi
+# ------------------------------------------------------------- 1 preflight
+log "step 1/7 preflight"
 PIP="$VENV/bin/python -m pip"
 pip_run $PIP install -q -U pip >/dev/null
 
 # ------------------------------------------------------------------ 3 deps
 log "step 3/7 dependencies"
-if (( SKIP_DEPS )); then
+if (( FAKE_DEPS )); then
+  printf 'TEST MODE: dependency download skipped (deps came from the copied venv)\n'
+elif (( SKIP_DEPS )); then
   printf 'skipped (--base-venv)\n'
 else
   printf 'Installing ROCm torch FIRST (from the ROCm wheel index), then the rest.\n'
@@ -104,13 +146,22 @@ log "step 4/7 vLLM core (editable install, compiles _rocm_C)"
 export ROCM_PATH="$ROCM" ROCM_HOME="$ROCM" CMAKE_PREFIX_PATH="$ROCM"
 export PYTORCH_ROCM_ARCH=gfx90a VLLM_TARGET_DEVICE=rocm MAX_JOBS=$JOBS
 export PIP_INDEX_URL
-( cd "$ROOT" && pip_run $PIP install -e . --no-build-isolation ) \
+# This fork has non-semantic tags (e.g. flashnext_v1); pin the version for
+# setuptools-scm so an editable install never parses them.
+export SETUPTOOLS_SCM_PRETEND_VERSION=${SETUPTOOLS_SCM_PRETEND_VERSION:-0.28.1rc0+cdna2}
+# cmake must configure OUTSIDE the source tree: with an in-tree build_temp,
+# editable installs leave build.ninja at the repo root and "cmake --build"
+# then fails with "could not load cache".
+BUILD_TMP=${CDNA2_BUILD_TMP:-/tmp/cdna2-build-$(id -u)}
+mkdir -p "$BUILD_TMP"
+( cd "$BUILD_TMP" && pip_run $PIP install -e "$ROOT" --no-build-isolation ) \
   || die "core install failed. Scroll up: cmake/hipcc errors name the cause. Common: ROCm cmake files missing (need $ROCM/lib/cmake), or ninja absent."
 
 # ------------------------------------------------------------------ 5 plugin
 log "step 5/7 GGUF plugin + bundled reader (order matters)"
 ( cd "$ROOT/gguf-plugin" && pip_run $PIP install -e . --no-build-isolation ) \
   || die "plugin failed to build. It compiles csrc/gguf/iq4_nl_m1_ed2sw.cu with hipcc (-O3 -ffp-contract=off --offload-arch=gfx90a). The error above names the tool or header."
+cleanup_pip_env
 # The bundled gguf-py is the ONLY reader that knows Swift Q2_0 = type 42.
 # Install it AFTER the plugin so it wins over any PyPI gguf the plugin pulled.
 pip_run $PIP install --no-deps --force-reinstall "$ROOT/gguf-plugin/gguf-py" \
