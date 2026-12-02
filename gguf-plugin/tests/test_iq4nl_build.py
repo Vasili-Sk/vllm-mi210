@@ -185,29 +185,40 @@ def test_equivalent_root_symlinks(monkeypatch, tmp_path, clean_roots):
     assert build.resolve_rocm_root(tmp_path) == tmp_path
 
 
-def test_missing_tools_fail_before_compile(monkeypatch, tmp_path, clean_roots):
-    monkeypatch.setattr(build.subprocess, "run", lambda *a, **k: pytest.fail("compile"))
-    with pytest.raises(RuntimeError, match="lacks required tools"):
-        build.build_object(tmp_path / "out", tmp_path)
+def test_shipped_object_gate_fails_closed(monkeypatch, tmp_path, clean_roots):
+    """A shipped code object that is not the verified object is refused."""
+    monkeypatch.setattr(build, "PLANES_OBJECT_SHA", "0" * 64)
+    with pytest.raises(RuntimeError, match="ED2sw shipped object is not"):
+        build.build_planes_object(tmp_path)
+
+
+def test_planes_body_corruption_rejects():
+    """The structural body check binds the executed ED2sw payload."""
+    source_root = Path(build.__file__).parent / "vllm_gguf_plugin/csrc/gguf"
+    data = bytearray((source_root / build.PLANES_OBJECT_NAME).read_bytes())
+    # flip one bit inside the .text payload; the .text SHA check must fire
+    _, text_section = build._planes_sections(bytes(data))[1][b".text"]
+    data[text_section[4] + 8] ^= 1
+    with pytest.raises(RuntimeError, match="ED2sw .text changed"):
+        build.verify_planes_object(bytes(data))
 
 
 @pytest.fixture(scope="module")
 def object_directory(tmp_path_factory):
-    """A real source rebuild is the positive control; no GPU is used."""
-    root = os.environ.get("ROCM_HOME") or os.environ.get("ROCM_PATH") or "/opt/rocm"
-    if not (Path(root) / "bin/hipcc").is_file():
-        pytest.skip("strict ROCm compiler unavailable")
-    return build.build_object(tmp_path_factory.mktemp("object"), root)
+    """Packaging the shipped, verified objects is the positive control; no GPU."""
+    return build.build_object(tmp_path_factory.mktemp("object"))
 
 
 @pytest.fixture(scope="module")
-def object_bytes(object_directory):
-    return (object_directory / "iq4_nl_m1.hsaco").read_bytes()
+def object_bytes():
+    source_root = Path(build.__file__).parent / "vllm_gguf_plugin/csrc/gguf"
+    return (source_root / "iq4_nl_m1.hsaco").read_bytes()
 
 
 @pytest.fixture(scope="module")
-def dense_object_bytes(object_directory):
-    return (object_directory / "iq4_nl_dense_c257.hsaco").read_bytes()
+def dense_object_bytes():
+    source_root = Path(build.__file__).parent / "vllm_gguf_plugin/csrc/gguf"
+    return (source_root / "iq4_nl_dense_c257.hsaco").read_bytes()
 
 
 def test_rebuilt_object_passes(object_bytes):
@@ -392,15 +403,19 @@ def test_descriptor_entry_offset_rejects(object_bytes):
 
 def test_source_mismatch_fails_closed(monkeypatch, tmp_path, clean_roots):
     monkeypatch.setattr(build, "SOURCE_SHA", "0" * 64)
-    monkeypatch.setattr(build.subprocess, "run", lambda *a, **k: pytest.fail("compile"))
     with pytest.raises(RuntimeError, match="accepted source changed"):
         build.build_object(tmp_path)
 
 
-def test_dense_source_mismatch_fails_closed(monkeypatch, tmp_path, clean_roots):
-    monkeypatch.setattr(build, "DENSE_SOURCE_SHA", "0" * 64)
-    monkeypatch.setattr(build.subprocess, "run", lambda *a, **k: pytest.fail("compile"))
-    with pytest.raises(RuntimeError, match="dense assembly changed"):
+def test_routed_object_gate_fails_closed(monkeypatch, tmp_path, clean_roots):
+    monkeypatch.setattr(build, "OBJECT_SHA", "0" * 64)
+    with pytest.raises(RuntimeError, match="routed object is not the accepted"):
+        build.build_object(tmp_path)
+
+
+def test_dense_object_gate_fails_closed(monkeypatch, tmp_path, clean_roots):
+    monkeypatch.setattr(build, "DENSE_OBJECT_SHA", "0" * 64)
+    with pytest.raises(RuntimeError, match="dense artifact changed"):
         build.build_object(tmp_path)
 
 

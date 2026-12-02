@@ -4,32 +4,32 @@
 
 import hashlib
 import os
-import shutil
 import struct
-import subprocess
 from pathlib import Path
 
 SOURCE_SHA = "73832e07a66a42db17b8c94d96809f74d0df8b256ba10a2f09bdb529dcb75ebd"
+OBJECT_SHA = "a81f5e7ef177d3169dbfccc79dd008e4d6ddaeb153745ac81fab4b9ebe9c3cbf"
 TEXT_SHA = "d4d809f62817108de7978cac77a92c2afbe5555680707b166895d530129b6032"
 SYMBOL_SHA = "138b33a079e4dfca09f1e02eff035b68290cf8cbf808b6b9b6f7cf6cd46b303c"
 FUNCTION_NAME = b"c195_iq4nl_m1_w2"
 DESCRIPTOR_NAME = b"c195_iq4nl_m1_w2.kd"
-DENSE_SOURCE_SHA = "8612e74b2c49f2bbab17caf6ce4886c446e46933ef4bc1dcc7bc3ee2178ea397"
 DENSE_OBJECT_SHA = "c9475ae6167a0bdc72e0b3fa62ad5def41d9c96ccab7e9a7e7e2af0da62bf066"
 DENSE_FUNCTION_NAME = b"c252_iq4nl_dense_p027"
 # Q495: the Q486 byte-neutral repacked arm, served as a third IQ4_NL object.
 # I500: the star ED2sw arm (x16 byte-neutral code plane, activations in VGPRs,
-# ILP-2, slc/glc policy bits). Verified by VQ508; the served body must be the
-# verified body, so both the sealed source and the policy-patched assembly that
-# was assembled into the verified code object are gated here. The assembly is
-# shipped and assembled directly, on the same precedent as iq4_nl_dense_c257.s:
-# ED2sw is ED2 with six cache-policy words set by the Q505 text patch, so a plain
-# recompile of the source does not reproduce it.
+# ILP-2, slc/glc policy bits). Verified by VQ508. The verified code object ships
+# as a compiled HSACO: the Q505 glc/slc policy words live in the machine code,
+# so the binary is the artifact of record, not an assembly listing. The whole
+# object SHA is gated and the executed body is re-checked structurally
+# (verify_planes_object). The sealed source stays in the tree for provenance
+# only: its SHA is gated, it is not recompiled.
 PLANES_SOURCE_NAME = "iq4_nl_m1_ed2sw.cu"
-PLANES_ASSEMBLY_NAME = "iq4_nl_m1_ed2sw.s"
+PLANES_OBJECT_NAME = "iq4_nl_m1_ed2sw.hsaco"
 PLANES_FUNCTION_NAME = b"q505_ED2sw"
 PLANES_SOURCE_SHA = "2d2d1e99f666a70502fe3816b8e6083f51d5214871b2344a2976f231962d6912"
-PLANES_ASSEMBLY_SHA = "9c9df7e268f1b7fbee30e5bfdd4586c41827b3d6144cc7f1478dac28e32044ac"
+PLANES_OBJECT_SHA = (
+    "63d2da2df0078245f28ff2865dc717259825f8cbfedef08f0b129b8c82d2dc56"
+)
 PLANES_TEXT_SHA = "3a0967001db70e8ea534839185ae4b081f1b4bcefb4a3a2159c0ee2cdc6c0347"
 PLANES_BODY_SHA = "062f6d556070d7d9d7576b90b76fccfb38037cba31d061c073d12bfdcc9c7e5b"
 PLANES_TEXT_SIZE = 18752
@@ -576,154 +576,62 @@ def verify_planes_object(data: bytes) -> None:
 
 
 def build_planes_object(directory: Path, rocm_root=None) -> Path:
-    """Build the ED2sw x16 arm into a header, on the same strict toolchain.
+    """Emit the ED2sw x16 header from the shipped, verified code object.
 
-    The shipped assembly is the Q505 policy-patched assembly of the sealed
-    source: hipcc -O3 -std=c++17 --offload-arch=gfx90a --cuda-device-only -S,
-    then the Q505 slc and glc text passes, then clang and ld.lld. Both the sealed
-    source SHA and the assembly SHA are gated, and the assembled .text and
-    function body SHAs are gated against the VQ508-verified artifact, so the
-    served object is byte-identical to the verified object.
+    The object of record is the compiled HSACO (the Q505 glc/slc policy words
+    are machine code). The gate is the whole-file SHA plus the structural body
+    check in verify_planes_object (.text SHA, symbol, body SHA, resource
+    record), so the served object is byte-identical to the VQ508-verified
+    object. No device toolchain is required here.
     """
     directory.mkdir(parents=True, exist_ok=True)
     source_root = Path(__file__).parent / "vllm_gguf_plugin/csrc/gguf"
     source = source_root / PLANES_SOURCE_NAME
-    shipped_assembly = source_root / PLANES_ASSEMBLY_NAME
     if hashlib.sha256(source.read_bytes()).hexdigest() != PLANES_SOURCE_SHA:
         raise RuntimeError("ED2sw source changed: FULL quant verification required")
-    if hashlib.sha256(shipped_assembly.read_bytes()).hexdigest() != PLANES_ASSEMBLY_SHA:
-        raise RuntimeError("ED2sw assembly changed: FULL quant verification required")
-    rocm = resolve_rocm_root(rocm_root)
-    tools = (rocm / "bin/hipcc", rocm / "llvm/bin/clang", rocm / "llvm/bin/ld.lld")
-    missing = [str(t) for t in tools if not t.is_file() or not os.access(t, os.X_OK)]
-    if missing:
-        raise RuntimeError(f"ED2sw build lacks tools: {', '.join(missing)}")
-    assembly, obj, code = [
-        directory / f"iq4_nl_m1_ed2sw.{s}" for s in ("s", "o", "hsaco")
-    ]
-    shutil.copyfile(shipped_assembly, assembly)
-    commands = [
-        [
-            str(tools[1]),
-            "-target",
-            "amdgcn-amd-amdhsa",
-            "-mcpu=gfx90a",
-            "-c",
-            str(assembly),
-            "-o",
-            str(obj),
-        ],
-        [str(tools[2]), "-shared", str(obj), "-o", str(code)],
-    ]
-    env = os.environ.copy()
-    for key in (
-        "HIPCC_COMPILE_FLAGS_APPEND",
-        "HIPCC_LINK_FLAGS_APPEND",
-        "CFLAGS",
-        "CXXFLAGS",
-        "CPPFLAGS",
-        "LDFLAGS",
-    ):
-        env.pop(key, None)
-    for command in commands:
-        print("ED2sw strict build:", " ".join(command), flush=True)
-        subprocess.run(command, env=env, check=True, timeout=180)
-    data = code.read_bytes()
+    data = (source_root / PLANES_OBJECT_NAME).read_bytes()
+    digest = hashlib.sha256(data).hexdigest()
+    if digest != PLANES_OBJECT_SHA:
+        raise RuntimeError(
+            "ED2sw shipped object is not the verified object: "
+            f"got {digest}, expected {PLANES_OBJECT_SHA}. "
+            "FULL quant verification required."
+        )
     verify_planes_object(data)
     _write_header(directory / "iq4nl_planes_object.h", "iq4nl_planes_object", data)
-    print("ED2sw HSACO SHA256:", hashlib.sha256(data).hexdigest(), flush=True)
+    print("ED2sw HSACO SHA256:", digest, flush=True)
     return directory
 
 
 def build_object(directory: Path, rocm_root=None) -> Path:
+    """Emit the IQ4_NL headers from the shipped, verified code objects.
+
+    Same policy as build_planes_object: the accepted gfx90a objects ship as
+    compiled HSACO binaries. The build verifies each one (whole-file SHA plus
+    the structural checks) and embeds it. The sealed .cu source stays in the
+    tree for provenance; its SHA stays gated. No device toolchain is required.
+    """
     directory.mkdir(parents=True, exist_ok=True)
     source_root = Path(__file__).parent / "vllm_gguf_plugin/csrc/gguf"
     source = source_root / "iq4_nl_m1.cu"
-    dense_source = source_root / "iq4_nl_dense_c257.s"
     if hashlib.sha256(source.read_bytes()).hexdigest() != SOURCE_SHA:
         raise RuntimeError(
             "IQ4_NL accepted source changed: FULL quant verification required"
         )
-    if hashlib.sha256(dense_source.read_bytes()).hexdigest() != DENSE_SOURCE_SHA:
+    data = (source_root / "iq4_nl_m1.hsaco").read_bytes()
+    digest = hashlib.sha256(data).hexdigest()
+    if digest != OBJECT_SHA:
         raise RuntimeError(
-            "IQ4_NL dense assembly changed: FULL quant verification required"
+            "IQ4_NL routed object is not the accepted object: "
+            f"got {digest}, expected {OBJECT_SHA}. FULL quant verification required."
         )
-    rocm = resolve_rocm_root(rocm_root)
-    tools = (rocm / "bin/hipcc", rocm / "llvm/bin/clang", rocm / "llvm/bin/ld.lld")
-    missing = [
-        str(tool)
-        for tool in tools
-        if not tool.is_file() or not os.access(tool, os.X_OK)
-    ]
-    if missing:
-        raise RuntimeError(
-            f"IQ4_NL ROCm root {rocm} lacks required tools: {', '.join(missing)}"
-        )
-    print("IQ4_NL strict build ROCm root:", rocm, flush=True)
-
-    assembly, obj, code = [
-        directory / f"iq4_nl_m1.{suffix}" for suffix in ("s", "o", "hsaco")
-    ]
-    dense_obj = directory / "iq4_nl_dense_c257.o"
-    dense_code = directory / "iq4_nl_dense_c257.hsaco"
-    commands = [
-        [
-            str(tools[0]),
-            "-O3",
-            "-ffp-contract=off",
-            "-std=c++17",
-            "--offload-arch=gfx90a",
-            "--cuda-device-only",
-            "-S",
-            str(source),
-            "-o",
-            str(assembly),
-        ],
-        [
-            str(tools[1]),
-            "-target",
-            "amdgcn-amd-amdhsa",
-            "-mcpu=gfx90a",
-            "-c",
-            str(assembly),
-            "-o",
-            str(obj),
-        ],
-        [str(tools[2]), "-shared", str(obj), "-o", str(code)],
-        [
-            str(tools[1]),
-            "-target",
-            "amdgcn-amd-amdhsa",
-            "-mcpu=gfx90a",
-            "-c",
-            str(dense_source),
-            "-o",
-            str(dense_obj),
-        ],
-        [str(tools[2]), "-shared", str(dense_obj), "-o", str(dense_code)],
-    ]
-    # Ambient HIP/C++ flags must not reinterpret the accepted device arithmetic.
-    env = os.environ.copy()
-    for key in (
-        "HIPCC_COMPILE_FLAGS_APPEND",
-        "HIPCC_LINK_FLAGS_APPEND",
-        "CFLAGS",
-        "CXXFLAGS",
-        "CPPFLAGS",
-        "LDFLAGS",
-    ):
-        env.pop(key, None)
-    for command in commands:
-        print("IQ4_NL strict build:", " ".join(command), flush=True)
-        subprocess.run(command, env=env, check=True, timeout=120)
-    data = code.read_bytes()
-    dense_data = dense_code.read_bytes()
+    dense_data = (source_root / "iq4_nl_dense_c257.hsaco").read_bytes()
     verify_object(data)
     verify_dense_object(dense_data)
     _write_header(directory / "iq4nl_object.h", "iq4nl_object", data)
     _write_header(directory / "iq4nl_dense_object.h", "iq4nl_dense_object", dense_data)
-    build_planes_object(directory, rocm)
-    print("IQ4_NL routed HSACO SHA256:", hashlib.sha256(data).hexdigest(), flush=True)
+    build_planes_object(directory)
+    print("IQ4_NL routed HSACO SHA256:", digest, flush=True)
     print(
         "IQ4_NL dense HSACO SHA256:",
         hashlib.sha256(dense_data).hexdigest(),

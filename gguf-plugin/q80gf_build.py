@@ -40,39 +40,21 @@ shared-expert output is written once with a single bf16 rounding.
 
 import hashlib
 import importlib.util
-import os
 import struct
-import subprocess
 import sys
 from pathlib import Path
 
-ASSEMBLY_NAME = "q8_0_gatefused_q326.s"
-ASSEMBLY_SHA = "9e66a949d94f57e73baf95156f662b3f120a261ad7945096074385b0614a7f2a"
+OBJECT_NAME = "q8_0_gatefused_q326.hsaco"
 OBJECT_SHA = "34b0167154deadf4a20bdef8d479ba7634e68c76fab095c68c75dc13754e9f2b"
 FUNCTION_NAME = b"q294"
 DESCRIPTOR_NAME = b"q294.kd"
 # Kernarg layout of the promoted body, in declaration order:
 #   const u8* W, const u16* XF, u16* out, int rows, const float* GATEP
-# The value is checked against the promoted assembly directive below, so the
-# host marshalling in csrc/q80gf_host.cpp and the promoted object cannot drift
-# apart without the build refusing to package.
+# The whole-file OBJECT_SHA pins the promoted object, so the host marshalling in
+# csrc/q80gf_host.cpp and the promoted object cannot drift apart without the
+# build refusing to package.
 KERNARG_SIZE = 40
-KERNARG_SIZE_DIRECTIVE = ".amdhsa_kernarg_size"
 EXPECTED_IDENT = b"\x7fELF\x02\x01\x01\x40\x04\x00\x00\x00\x00\x00\x00\x00"
-
-
-def _check_kernarg_size(assembly_text: str) -> None:
-    """Refuse an assembly whose kernarg region is not the pinned 40 bytes."""
-    recorded = [
-        int(line.split()[-1])
-        for line in assembly_text.splitlines()
-        if line.strip().startswith(KERNARG_SIZE_DIRECTIVE)
-    ]
-    if recorded != [KERNARG_SIZE]:
-        raise RuntimeError(
-            "Q8_0 gate fusion promoted assembly kernarg size is "
-            f"{recorded}, expected exactly [{KERNARG_SIZE}]"
-        )
 
 
 def _bounded(data: bytes, start: int, length: int, label: str) -> bytes:
@@ -179,54 +161,19 @@ def resolve_rocm_root(torch_rocm_home=None) -> Path:
 
 
 def build_object(directory: Path, rocm_root=None) -> Path:
-    """Rebuild the promoted object and emit the header that embeds it."""
+    """Emit the header that embeds the shipped, promoted code object.
+
+    The promoted Q8_0 gate-fusion kernel ships as a compiled HSACO. The gate is
+    the whole-file SHA plus the symbol extent check; no device toolchain is
+    required at install time.
+    """
     directory.mkdir(parents=True, exist_ok=True)
-    assembly = Path(__file__).parent / "vllm_gguf_plugin/csrc/gguf" / ASSEMBLY_NAME
-    if hashlib.sha256(assembly.read_bytes()).hexdigest() != ASSEMBLY_SHA:
-        raise RuntimeError(
-            "Q8_0 gate fusion promoted assembly changed: FULL quant verification "
-            "required"
-        )
-    _check_kernarg_size(assembly.read_text())
-    rocm = resolve_rocm_root(rocm_root)
-    clang = rocm / "llvm/bin/clang"
-    lld = rocm / "llvm/bin/ld.lld"
-    for tool in (clang, lld):
-        if not tool.is_file() or not os.access(tool, os.X_OK):
-            raise RuntimeError(f"Q8_0 gate fusion lacks required tool: {tool}")
-    obj = directory / "q8_0_gatefused_q326.o"
-    code = directory / "q8_0_gatefused_q326.hsaco"
-    env = os.environ.copy()
-    # Ambient HIP/C++ flags must not reinterpret the accepted device build.
-    for key in (
-        "HIPCC_COMPILE_FLAGS_APPEND",
-        "HIPCC_LINK_FLAGS_APPEND",
-        "CFLAGS",
-        "CXXFLAGS",
-        "CPPFLAGS",
-        "LDFLAGS",
-    ):
-        env.pop(key, None)
-    for command in (
-        [
-            str(clang),
-            "-target",
-            "amdgcn-amd-amdhsa",
-            "-mcpu=gfx90a",
-            "-c",
-            str(assembly),
-            "-o",
-            str(obj),
-        ],
-        [str(lld), "-shared", str(obj), "-o", str(code)],
-    ):
-        print("Q8_0 gate fusion strict build:", " ".join(command), flush=True)
-        subprocess.run(command, env=env, check=True, timeout=300)
+    code = Path(__file__).parent / "vllm_gguf_plugin/csrc/gguf" / OBJECT_NAME
     data = code.read_bytes()
     digest = hashlib.sha256(data).hexdigest()
     if digest != OBJECT_SHA:
         raise RuntimeError(
-            "Q8_0 gate fusion rebuilt object is not the promoted object: "
+            "Q8_0 gate fusion shipped object is not the promoted object: "
             f"got {digest}, expected {OBJECT_SHA}. FULL quant verification required."
         )
     symbols = _symbols(data)
