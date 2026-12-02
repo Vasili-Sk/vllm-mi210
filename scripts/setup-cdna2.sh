@@ -87,6 +87,29 @@ pip_run() {
   fi
 }
 
+# repo.amd.com can be slow from some networks; default pip timeout of 15 s
+# makes whole-index resolution fail on secondary packages.
+PIP=""
+pip() { pip_run $PIP --timeout 120 --retries 5 "$@"; }
+
+# ------------------------------------------------------------- 1 preflight
+log "step 1/7 preflight"
+command -v python3.12 >/dev/null || die "python3.12 not found (this engine is built on 3.12)"
+# python3-venv may be missing (no ensurepip). venv --without-pip + get-pip works
+# without root, so this is a warning, not a stop.
+python3.12 -c "import ensurepip" 2>/dev/null || warn "python3.12-venv not installed; venv is created without pip and bootstrapped via get-pip.py (sudo apt install python3.12-venv avoids this)"
+[[ -d "$ROCM" ]] || die "ROCm not found at $ROCM; pass --rocm /opt/rocm-<ver>"
+grep -q "7\.2" "$ROCM/.info/version" 2>/dev/null || warn "ROCm at $ROCM is not 7.2.x (verified stack: 7.2.1)"
+gpu=0
+for pci in /sys/bus/pci/devices/*; do
+  [[ -r "$pci/device" ]] || continue
+  case "$(<"$pci/device")" in 0x740*|0x744*|0x67*) gpu=1 ;; esac
+done
+(( gpu )) || warn "no MI-series GPU (PCI 0x740x/0x744x/0x67xx) visible; build works, serving will not"
+free_gb=$(df -BG --output=avail "$HOME" | tail -1 | tr -dc '0-9')
+(( free_gb >= 25 )) || die "only ${free_gb} GB free in \$HOME; need ~25 GB"
+printf 'repo %s (%s)\nvenv %s\nrocm %s\n' "$ROOT" "$(git -C "$ROOT" rev-parse --short HEAD 2>/dev/null || echo no-git)" "$VENV" "$ROCM"
+
 # ------------------------------------------------------------------ 2 venv
 log "step 2/7 venv"
 if [[ -x "$VENV/bin/python" ]]; then
@@ -101,25 +124,19 @@ elif (( FAKE_DEPS )); then
     printf 'TEST MODE in place: VENV == REF_VENV, nothing copied\n'
   fi
 else
-  python3.12 -m venv "$VENV" || die "venv creation failed"
+  if python3.12 -c "import ensurepip" 2>/dev/null; then
+    python3.12 -m venv "$VENV" || die "venv creation failed"
+  else
+    python3.12 -m venv --without-pip "$VENV" || die "venv creation failed"
+    printf 'bootstrapping pip (python3-venv not installed) ...\n'
+    pip_run curl -fsSL https://bootstrap.pypa.io/get-pip.py -o "$VENV/get-pip.py" \
+      || die "could not download get-pip.py (needed because python3-venv is absent). Install python3.12-venv or provide a proxy for bootstrap.pypa.io."
+    "$VENV/bin/python" "$VENV/get-pip.py" -q || die "get-pip.py failed"
+    rm -f "$VENV/get-pip.py"
+  fi
 fi
-command -v python3.12 >/dev/null || die "python3.12 not found (this engine is built on 3.12)"
-[[ -d "$ROCM" ]] || die "ROCm not found at $ROCM; pass --rocm /opt/rocm-<ver>"
-grep -q "7\.2" "$ROCM/.info/version" 2>/dev/null || warn "ROCm at $ROCM is not 7.2.x (verified stack: 7.2.1)"
-gpu=0
-for pci in /sys/bus/pci/devices/*; do
-  [[ -r "$pci/device" ]] || continue
-  case "$(<"$pci/device")" in 0x740*|0x744*|0x67*) gpu=1 ;; esac
-done
-(( gpu )) || warn "no MI-series GPU (PCI 0x740x/0x744x/0x67xx) visible; build works, serving will not"
-free_gb=$(df -BG --output=avail "$HOME" | tail -1 | tr -dc '0-9')
-(( free_gb >= 25 )) || die "only ${free_gb} GB free in \$HOME; need ~25 GB"
-printf 'repo %s (%s)\nvenv %s\nrocm %s\n' "$ROOT" "$(git -C "$ROOT" rev-parse --short HEAD 2>/dev/null || echo no-git)" "$VENV" "$ROCM"
-
-# ------------------------------------------------------------- 1 preflight
-log "step 1/7 preflight"
 PIP="$VENV/bin/python -m pip"
-pip_run $PIP install -q -U pip >/dev/null
+pip install -q -U pip >/dev/null
 
 # ------------------------------------------------------------------ 3 deps
 log "step 3/7 dependencies"
@@ -128,15 +145,18 @@ if (( FAKE_DEPS )); then
 elif (( SKIP_DEPS )); then
   printf 'skipped (--base-venv)\n'
 else
-  printf 'Installing ROCm torch FIRST (from the ROCm wheel index), then the rest.\n'
+  printf 'Installing the repo-pinned build dependencies (requirements/build/rocm.txt:\n'
+  printf 'torch/torchvision/torchaudio/triton from the AMD wheel index, cmake, setuptools).\n'
   printf 'If your network needs a mirror, export PIP_INDEX_URL before running.\n'
-  # torch/ROCm wheel index for ROCm 7.2; adjust for other ROCm versions:
-  pip_run $PIP install torch --index-url https://download.pytorch.org/whl/rocm7.2 \
-    || die "torch (ROCm build) install failed. Point --index-url at a reachable ROCm torch wheel, or use --base-venv with a venv that already has ROCm torch."
-  pip_run $PIP install "setuptools>=77,<80" wheel ninja packaging "setuptools-scm>=8" \
-    cmake regex safetensors numpy requests tqdm pillow pyyaml einops cloudpickle \
-    msgspec filelock protobuf lm-format-enforcer partial-json-parser \
-    || die "dependency install failed; the message above names the package"
+  pip install -r "$ROOT/requirements/build/rocm.txt" \
+    || die "build-dependency install failed. Common causes: no network to repo.amd.com (the file's --extra-index-url), or a CUDA torch won resolution. Fallback: install a ROCm torch by hand and rerun with --base-venv."
+  printf 'Installing the runtime dependency set (requirements/rocm.txt; the same file\n'
+  printf 'pip install -e . reads at install time - installed now for clear errors).\n'
+  pip install -r "$ROOT/requirements/rocm.txt" \
+    || die "runtime dependency install failed; the message above names the package"
+  printf 'NOTE aiter: not on PyPI. The verified stack uses the aiter gfx90a wheel\n'
+  printf '(v0.1.21 line, built with PYTORCH_ROCM_ARCH=gfx90a). Without it vLLM still\n'
+  printf 'serves (step 6 skips), attention uses non-AITER paths.\n'
 fi
 "$VENV/bin/python" -c 'import torch,sys; assert getattr(torch.version,"hip",None), "torch is not a ROCm build"; print("torch", torch.__version__, "hip", torch.version.hip)' \
   || die "torch in venv has no ROCm; fix step 3 or use --base-venv"
@@ -154,17 +174,17 @@ export SETUPTOOLS_SCM_PRETEND_VERSION=${SETUPTOOLS_SCM_PRETEND_VERSION:-0.28.1rc
 # then fails with "could not load cache".
 BUILD_TMP=${CDNA2_BUILD_TMP:-/tmp/cdna2-build-$(id -u)}
 mkdir -p "$BUILD_TMP"
-( cd "$BUILD_TMP" && pip_run $PIP install -e "$ROOT" --no-build-isolation ) \
+( cd "$BUILD_TMP" && pip install -e "$ROOT" --no-build-isolation ) \
   || die "core install failed. Scroll up: cmake/hipcc errors name the cause. Common: ROCm cmake files missing (need $ROCM/lib/cmake), or ninja absent."
 
 # ------------------------------------------------------------------ 5 plugin
 log "step 5/7 GGUF plugin + bundled reader (order matters)"
-( cd "$ROOT/gguf-plugin" && pip_run $PIP install -e . --no-build-isolation ) \
+( cd "$ROOT/gguf-plugin" && pip install -e . --no-build-isolation ) \
   || die "plugin failed to build. It compiles csrc/gguf/iq4_nl_m1_ed2sw.cu with hipcc (-O3 -ffp-contract=off --offload-arch=gfx90a). The error above names the tool or header."
 cleanup_pip_env
 # The bundled gguf-py is the ONLY reader that knows Swift Q2_0 = type 42.
 # Install it AFTER the plugin so it wins over any PyPI gguf the plugin pulled.
-pip_run $PIP install --no-deps --force-reinstall "$ROOT/gguf-plugin/gguf-py" \
+pip install --no-deps --force-reinstall "$ROOT/gguf-plugin/gguf-py" \
   || die "bundled gguf reader install failed"
 
 # ------------------------------------------------------------------ 6 aiter
@@ -190,7 +210,11 @@ from vllm_gguf_plugin.plugin import register; register()
 from vllm_gguf_plugin import iq4nl
 from vllm_gguf_plugin.settings import iq4_nl_w2_prefill_f1
 assert int(gguf.GGMLQuantizationType.Q2_0) == 42, "step 5 order wrong: PyPI gguf shadows the bundled reader"
+import vllm.platforms.rocm  # registers the _rocm_C custom-op schemas
 assert hasattr(torch.ops._rocm_C, "qwen4_exp_qsa_project"), "step 4: core built without Qwen4Exp kernels"
+# NOTE: vllm.platforms.rocm must be imported first: it force-loads vllm._rocm_C,
+# which populates the torch.ops._rocm_C namespace. A bare 'import vllm._rocm_C'
+# gives a namespace object with no attributes (schemas register on load).
 assert vllm_gguf_plugin.ops._CUDA_ENABLED, "_C_gguf missing or VLLM_GGUF_USE_CUDA=0"
 assert iq4nl._AVAILABLE is True, "_C_iq4nl not built: IQ4_NL would run reference dispatch (slow)"
 assert iq4_nl_w2_prefill_f1() is True and iq4nl.planes_enabled() is True, "star flags not default-on: branch too old?"
