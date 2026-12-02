@@ -48,7 +48,19 @@ rsync -a --delete --exclude='__pycache__/' \
 find "$site/vllm" "$site/vllm_gguf_plugin" "$site/gguf" \
   -type d -name __pycache__ -prune -exec rm -rf {} +
 
-source "$HOME/scratch/env.sh" vllm-cdna2-dev-build >/dev/null
+source "$HOME/scratch/env.sh" vllm-cdna2-dev-build >/dev/null 2>&1 || {
+  # The author-machine scratch helper is optional: fall back to a local scratch
+  # directory so the script also works on a fresh machine.
+  BUILD_SCRATCH=${BUILD_SCRATCH:-${TMPDIR:-/tmp}/cdna2-dev-build}
+  mkdir -p "$BUILD_SCRATCH"/{tmp,inductor,torch_ext,triton,xdg}
+  export TMPDIR="$BUILD_SCRATCH/tmp" TORCHINDUCTOR_CACHE_DIR="$BUILD_SCRATCH/inductor"
+  export TORCH_EXTENSIONS_DIR="$BUILD_SCRATCH/torch_ext" TRITON_CACHE_DIR="$BUILD_SCRATCH/triton"
+  export XDG_CACHE_HOME="$BUILD_SCRATCH/xdg"
+}
+export ROCM_PATH
+# This fork has non-semantic tags (e.g. flashnext_v1); setuptools-scm cannot parse
+# them, so a native build of the core must pin the version.
+export SETUPTOOLS_SCM_PRETEND_VERSION=${SETUPTOOLS_SCM_PRETEND_VERSION:-0.28.1rc0+cdna2}
 export ROCM_PATH
 export PYTORCH_ROCM_ARCH=gfx90a
 export VLLM_TARGET_DEVICE=rocm
