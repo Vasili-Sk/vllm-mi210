@@ -191,8 +191,10 @@ from vllm_gguf_plugin import iq4nl
 from vllm_gguf_plugin.settings import iq4_nl_w2_prefill_f1
 assert int(gguf.GGMLQuantizationType.Q2_0) == 42, "step 5 order wrong: PyPI gguf shadows the bundled reader"
 assert hasattr(torch.ops._rocm_C, "qwen4_exp_qsa_project"), "step 4: core built without Qwen4Exp kernels"
+assert vllm_gguf_plugin.ops._CUDA_ENABLED, "_C_gguf missing or VLLM_GGUF_USE_CUDA=0"
+assert iq4nl._AVAILABLE is True, "_C_iq4nl not built: IQ4_NL would run reference dispatch (slow)"
 assert iq4_nl_w2_prefill_f1() is True and iq4nl.planes_enabled() is True, "star flags not default-on: branch too old?"
-print("ALL OK — gguf Q2_0=42, Qwen4Exp kernels, plugin natives, IQ4_NL stars ON; vllm", vllm.__version__)
+print("ALL OK — gguf Q2_0=42, Qwen4Exp kernels, _C_gguf + _C_iq4nl natives live (no reference dispatch), IQ4_NL stars ON; vllm", vllm.__version__)
 PY
 
 cat <<EOF
