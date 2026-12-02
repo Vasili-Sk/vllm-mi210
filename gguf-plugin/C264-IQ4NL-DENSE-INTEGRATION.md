@@ -1,5 +1,12 @@
 # C264 IQ4_NL dense shared-expert down integration
 
+> **Build note (2026-12-03):** the shipped artifact for this kernel is now the
+> compiled object `vllm_gguf_plugin/csrc/gguf/iq4_nl_dense_c257.hsaco`. The
+> assembly listing `iq4_nl_dense_c257.s` and the install-time clang/ld.lld step
+> are removed; `iq4nl_build.py` verifies the shipped object (whole-file SHA plus
+> the promoted-artifact check) and embeds it. The text below describes the
+> original C264 build path.
+
 ## Assignment and result
 
 C264 extended the existing optional IQ4_NL routed-W2 package with QuantDB R610's native dense shared-expert down kernel for the exact logical operation M=1, K=640, N=2560. Acceptance required an installed-wheel path with no runtime compiler or external artifact, exact guarded dispatch and fallback preservation, short GPU correctness/graph/real-payload gates, matched-empty body rate at least 400.594 GB/s, and a normal graph-mode engine result of at least 35.00 tok/s.

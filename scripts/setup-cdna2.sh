@@ -21,20 +21,24 @@
 # Author-machine helpers (~/scratch/env.sh, ~/mi210_lock) are NOT required.
 #
 # Usage: scripts/setup-cdna2.sh [--venv PATH] [--base-venv PATH] [--rocm PATH]
-#                               [--skip-deps] [--jobs N] [--fake-deps]
+#                               [--skip-deps] [--jobs N] [--fake-deps] [--dev]
 #   --fake-deps  TEST MODE: no dependency downloads. Copies the reference venv
 #                at REF_VENV (default ~/venvs/vllm-cdna2-base) as the deps.
+#   --dev        also build the static development environment (calls
+#                scripts/update-cdna2-dev-env.sh --recreate --native-all).
 # Proxy note: pip here UNSETS *_proxy. Override with KEEP_PROXY=1.
 set -euo pipefail
 
 REF_VENV=${REF_VENV:-$HOME/venvs/vllm-cdna2-base}
 FAKE_DEPS=0
+MAKE_DEV=0
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --venv)      VENV=$2; shift 2 ;;
     --base-venv) VENV=$2; SKIP_DEPS=1; shift 2 ;;
     --fake-deps) FAKE_DEPS=1; shift ;;
+    --dev)       MAKE_DEV=1; shift ;;
     --rocm)      ROCM=$2; shift 2 ;;
     --jobs)      JOBS=$2; shift 2 ;;
     --skip-deps) SKIP_DEPS=1; shift ;;
@@ -220,6 +224,13 @@ assert iq4nl._AVAILABLE is True, "_C_iq4nl not built: IQ4_NL would run reference
 assert iq4_nl_w2_prefill_f1() is True and iq4nl.planes_enabled() is True, "star flags not default-on: branch too old?"
 print("ALL OK — gguf Q2_0=42, Qwen4Exp kernels, _C_gguf + _C_iq4nl natives live (no reference dispatch), IQ4_NL stars ON; vllm", vllm.__version__)
 PY
+
+if (( MAKE_DEV )); then
+  log "extra: static development environment (scripts/update-cdna2-dev-env.sh)"
+  BASE_VENV="$VENV" TARGET="${DEV_VENV:-$HOME/venvs/vllm-cdna2-dev}" \
+    "$ROOT/scripts/update-cdna2-dev-env.sh" --recreate --native-all \
+    || die "update-cdna2-dev-env.sh failed"
+fi
 
 cat <<EOF
 
