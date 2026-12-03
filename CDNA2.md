@@ -11,8 +11,8 @@ This repository is the source tree for the combined CDNA2 engine for MI210
 - `gguf-plugin/` contains the GGUF plugin source.
 - `gguf-plugin/gguf-py/` contains the GGUF reader source that supports Swift
   `Q2_0` type 42. No PyPI `gguf` package understands that type.
-- `gguf-plugin/vllm_gguf_plugin/csrc/gguf/*.hsaco` contains the sealed, verified
-  device code objects (see Sealed code objects).
+- `gguf-plugin/sealed/` contains the sealed device sources and the promoted
+  assembly patch editors (see Sealed device code).
 - `scripts/` contains the setup, development, and benchmark commands.
 
 The build compiles the native code from this tree. It does not copy native
@@ -66,28 +66,38 @@ dependencies:
 The development environment is `~/venvs/vllm-cdna2-dev`. `BASE_VENV` selects the
 reference environment it copies from.
 
-## Sealed code objects
+## Sealed device code
 
-Some promoted gfx90a kernels ship as **compiled code objects**, not as assembly
-listings:
+No binary and no assembly listing is committed. Every promoted gfx90a kernel is
+rebuilt on the build machine, from a source in this tree, by
+`gguf-plugin/sealed_build.py`, and then embedded into the host source.
 
-| object | role |
-|---|---|
-| `iq4_nl_m1.hsaco` | IQ4_NL routed MoE M=1 consumer (c195) |
-| `iq4_nl_dense_c257.hsaco` | IQ4_NL dense M=1 consumer (c252) |
-| `iq4_nl_m1_ed2sw.hsaco` | IQ4_NL star decode arm (Q505 `ED2sw`, slc/glc policy words in machine code) |
-| `q8_0_gatefused_q326.hsaco` | Q8_0 gate-fused consumer (q294) |
+| object | sealed source | pipeline |
+|---|---|---|
+| `iq4_nl_m1` | `csrc/gguf/iq4_nl_m1.cu` | compile |
+| `iq4_nl_dense_c257` | `sealed/sources/iq4_nl_dense_p027.cu` + `iq4_nl_dense_pipe.cu` | compile with `-mllvm -amdgpu-mfma-vgpr-form`, then the three C257 prepass editors |
+| `iq4_nl_m1_ed2sw` | `csrc/gguf/iq4_nl_m1_ed2sw.cu` | compile, rename the ED2 body, then the Q505 policy editors (`slc` on the code-plane loads, `glc` on the store) |
+| `q8_0_gatefused_q326` | `sealed/sources/q8_0_gatefused_q326.cu` | compile with the star arm defines, link `--build-id=none` |
 
-Policy:
+Why an assembly pass exists: clang/LLVM exposes no cache-policy builtin and no
+gfx90a target feature for `glc`/`slc` — the builtin is an undeclared identifier
+and `-target-feature help` lists no glc/slc entry. The policy bits (`glc` = bit
+16, `slc` = bit 17) are therefore set as assembler modifiers on the emitted
+assembly and the listing is reassembled. `sealed_build.py` automates that, and a
+patch that matches no instruction fails the build instead of emitting a null
+arm.
 
-- the sealed source (`.cu`, or the hand-patched listing where no source exists)
-  stays in the tree, and its SHA stays gated: provenance only;
-- the build reads the shipped `.hsaco`, checks its whole-file SHA, then runs the
-  structural checks (`.text` SHA, symbol, body SHA, resource record), then
-  embeds it into the host source;
-- a SHA or body mismatch stops the build with `FULL quant verification
-  required`. A verifier must re-measure the kernel before a new object ships;
-- no device toolchain is needed for these objects at install time.
+The gate is the executed payload: `.text` size and SHA256, the kernel symbol,
+and for ED2sw also the body SHA and the resource record. The whole-file SHA of
+an ELF is not a gate, because linker metadata is not reproducible between
+runs while the payload is. A mismatch stops the build and a verifier must
+re-measure the kernel before the constants change.
+
+A separately shipped object package may supply the binaries: set
+`CDNA2_OBJECT_DIR=/path`, and the same payload gate applies to it.
+
+Because the build compiles device code, the install needs the ROCm device
+toolchain: `ROCM_PATH`, `hipcc`, `clang`, and `ld.lld`.
 
 ## Benchmark
 

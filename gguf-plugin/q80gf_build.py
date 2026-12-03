@@ -161,21 +161,17 @@ def resolve_rocm_root(torch_rocm_home=None) -> Path:
 
 
 def build_object(directory: Path, rocm_root=None) -> Path:
-    """Emit the header that embeds the shipped, promoted code object.
+    """Emit the header that embeds the rebuilt, promoted code object.
 
-    The promoted Q8_0 gate-fusion kernel ships as a compiled HSACO. The gate is
-    the whole-file SHA plus the symbol extent check; no device toolchain is
-    required at install time.
+    The Q8_0 gate-fused kernel is rebuilt here from the sealed source by the
+    Q326 promoted pipeline (compile with the star arm defines, link with
+    --build-id=none) and gated on the executed payload (.text size + SHA256).
+    Nothing binary is committed. CDNA2_OBJECT_DIR overrides with a separately
+    shipped object; the payload gate still applies.
     """
     directory.mkdir(parents=True, exist_ok=True)
-    code = Path(__file__).parent / "vllm_gguf_plugin/csrc/gguf" / OBJECT_NAME
-    data = code.read_bytes()
+    data = _load_iq4nl_build()._sealed_object("q8_0_gatefused_q326", rocm_root)
     digest = hashlib.sha256(data).hexdigest()
-    if digest != OBJECT_SHA:
-        raise RuntimeError(
-            "Q8_0 gate fusion shipped object is not the promoted object: "
-            f"got {digest}, expected {OBJECT_SHA}. FULL quant verification required."
-        )
     symbols = _symbols(data)
     function = symbols[FUNCTION_NAME]
     if function[4] <= 0:
@@ -183,8 +179,8 @@ def build_object(directory: Path, rocm_root=None) -> Path:
     print("Q8_0 gate fusion HSACO SHA256:", digest, flush=True)
     path = directory / "q80gf_object.h"
     path.write_text(
-        "// Generated from the promoted, body-verified Q8_0 gate-fused code object.\n"
-        f"// SHA-256 {OBJECT_SHA}\n"
+        "// Generated from the rebuilt, payload-verified Q8_0 gate-fused code object.\n"
+        f"// SHA-256 {digest}\n"
         "alignas(16) static const unsigned char q80gf_object[] = {\n"
         + ",".join(str(byte) for byte in data)
         + "\n};\n"

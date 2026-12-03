@@ -17,12 +17,13 @@ DENSE_OBJECT_SHA = "c9475ae6167a0bdc72e0b3fa62ad5def41d9c96ccab7e9a7e7e2af0da62b
 DENSE_FUNCTION_NAME = b"c252_iq4nl_dense_p027"
 # Q495: the Q486 byte-neutral repacked arm, served as a third IQ4_NL object.
 # I500: the star ED2sw arm (x16 byte-neutral code plane, activations in VGPRs,
-# ILP-2, slc/glc policy bits). Verified by VQ508. The verified code object ships
-# as a compiled HSACO: the Q505 glc/slc policy words live in the machine code,
-# so the binary is the artifact of record, not an assembly listing. The whole
-# object SHA is gated and the executed body is re-checked structurally
-# (verify_planes_object). The sealed source stays in the tree for provenance
-# only: its SHA is gated, it is not recompiled.
+# ILP-2, slc/glc policy bits). Verified by VQ508.
+#
+# Nothing binary is committed. Each object is rebuilt on the build machine from
+# the source in this tree by sealed_build.py; see its module docstring for the
+# per-kernel pipeline and for why the policy bits must be set by an assembly
+# pass. Gates are on the executed payload (.text size + SHA256, symbol, body,
+# resource record), never on the whole-file SHA of an ELF.
 PLANES_SOURCE_NAME = "iq4_nl_m1_ed2sw.cu"
 PLANES_OBJECT_NAME = "iq4_nl_m1_ed2sw.hsaco"
 PLANES_FUNCTION_NAME = b"q505_ED2sw"
@@ -440,13 +441,58 @@ def verify_object(data: bytes) -> None:
         )
 
 
+def _load_sealed_build():
+    """Load sealed_build.py from this directory (setup.py imports by path)."""
+    import importlib.util
+
+    path = Path(__file__).resolve().parent / "sealed_build.py"
+    spec = importlib.util.spec_from_file_location("cdna2_sealed_build", path)
+    if spec is None or spec.loader is None:
+        raise RuntimeError(f"cannot load {path}")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def _sealed_object(name: str, rocm_root=None) -> bytes:
+    """Return one sealed code object, built on this machine.
+
+    Order: a separately shipped object package (CDNA2_OBJECT_DIR/<name>.hsaco),
+    otherwise the promoted pipeline in sealed_build.py, which compiles the
+    sealed source and applies the promoted assembly patches. No binary is
+    committed. Both paths are gated on the executed payload (.text size and
+    SHA256), so an object from the package must be the promoted payload.
+    """
+    package = os.environ.get("CDNA2_OBJECT_DIR")
+    if package:
+        candidate = Path(package).expanduser() / f"{name}.hsaco"
+        if candidate.is_file():
+            data = candidate.read_bytes()
+            spec = _load_sealed_build().PIPELINES[name]
+            text = _load_sealed_build()._text_section(data)
+            if len(text) != spec["text_size"] or hashlib.sha256(text).hexdigest() != spec[
+                "text_sha256"
+            ]:
+                raise RuntimeError(
+                    f"{name}: object from CDNA2_OBJECT_DIR is not the promoted payload"
+                )
+            print(f"{name}: taken from object package {candidate}", flush=True)
+            return data
+    return _load_sealed_build().build_object(name, rocm=rocm_root)
+
+
 def verify_dense_object(data: bytes) -> None:
-    """Bind the packaged dense consumer to the promoted R610 artifact."""
-    digest = hashlib.sha256(data).hexdigest()
-    if digest != DENSE_OBJECT_SHA:
+    """Bind the packaged dense consumer to the promoted R610 payload."""
+    text = _load_sealed_build()._text_section(data)
+    spec = _load_sealed_build().PIPELINES["iq4_nl_dense_c257"]
+    if len(text) != spec["text_size"] or hashlib.sha256(text).hexdigest() != spec[
+        "text_sha256"
+    ]:
         raise RuntimeError(
-            "IQ4_NL dense artifact changed: FULL quant verification required"
+            "IQ4_NL dense payload changed: FULL quant verification required"
         )
+    if DENSE_FUNCTION_NAME not in data:
+        raise RuntimeError("IQ4_NL dense kernel symbol missing")
 
 
 def _write_header(path: Path, name: str, data: bytes) -> None:
@@ -576,62 +622,42 @@ def verify_planes_object(data: bytes) -> None:
 
 
 def build_planes_object(directory: Path, rocm_root=None) -> Path:
-    """Emit the ED2sw x16 header from the shipped, verified code object.
+    """Emit the ED2sw x16 header from the source in this tree.
 
-    The object of record is the compiled HSACO (the Q505 glc/slc policy words
-    are machine code). The gate is the whole-file SHA plus the structural body
-    check in verify_planes_object (.text SHA, symbol, body SHA, resource
-    record), so the served object is byte-identical to the VQ508-verified
-    object. No device toolchain is required here.
+    The Q505 glc/slc cache-policy words cannot be set by any clang builtin or
+    gfx90a target feature (both were probed: the builtin is undeclared and
+    -target-feature lists no glc/slc entry), so the promoted pipeline compiles
+    the sealed .cu and sets the policy bits as assembler modifiers on the
+    emitted assembly, then reassembles. sealed_build.py automates that pipeline
+    and gates the .text payload against the VQ508-verified object.
     """
     directory.mkdir(parents=True, exist_ok=True)
-    source_root = Path(__file__).parent / "vllm_gguf_plugin/csrc/gguf"
-    source = source_root / PLANES_SOURCE_NAME
-    if hashlib.sha256(source.read_bytes()).hexdigest() != PLANES_SOURCE_SHA:
-        raise RuntimeError("ED2sw source changed: FULL quant verification required")
-    data = (source_root / PLANES_OBJECT_NAME).read_bytes()
-    digest = hashlib.sha256(data).hexdigest()
-    if digest != PLANES_OBJECT_SHA:
-        raise RuntimeError(
-            "ED2sw shipped object is not the verified object: "
-            f"got {digest}, expected {PLANES_OBJECT_SHA}. "
-            "FULL quant verification required."
-        )
+    data = _sealed_object("iq4_nl_m1_ed2sw", rocm_root)
     verify_planes_object(data)
     _write_header(directory / "iq4nl_planes_object.h", "iq4nl_planes_object", data)
-    print("ED2sw HSACO SHA256:", digest, flush=True)
+    print("ED2sw HSACO SHA256:", hashlib.sha256(data).hexdigest(), flush=True)
     return directory
 
 
 def build_object(directory: Path, rocm_root=None) -> Path:
-    """Emit the IQ4_NL headers from the shipped, verified code objects.
+    """Emit the IQ4_NL headers from the sealed sources in this tree.
 
-    Same policy as build_planes_object: the accepted gfx90a objects ship as
-    compiled HSACO binaries. The build verifies each one (whole-file SHA plus
-    the structural checks) and embeds it. The sealed .cu source stays in the
-    tree for provenance; its SHA stays gated. No device toolchain is required.
+    Every object is rebuilt on this machine by the promoted pipeline for that
+    kernel (compile, then the promoted assembly patches where the campaign used
+    them) and gated on the executed payload: .text size and SHA256, the kernel
+    symbol, and for ED2sw the body SHA and the resource record. The whole-file
+    SHA is not a gate: linker metadata (build-id, symbol-table order) is not
+    reproducible, while the executed payload is.
     """
     directory.mkdir(parents=True, exist_ok=True)
-    source_root = Path(__file__).parent / "vllm_gguf_plugin/csrc/gguf"
-    source = source_root / "iq4_nl_m1.cu"
-    if hashlib.sha256(source.read_bytes()).hexdigest() != SOURCE_SHA:
-        raise RuntimeError(
-            "IQ4_NL accepted source changed: FULL quant verification required"
-        )
-    data = (source_root / "iq4_nl_m1.hsaco").read_bytes()
-    digest = hashlib.sha256(data).hexdigest()
-    if digest != OBJECT_SHA:
-        raise RuntimeError(
-            "IQ4_NL routed object is not the accepted object: "
-            f"got {digest}, expected {OBJECT_SHA}. FULL quant verification required."
-        )
-    dense_data = (source_root / "iq4_nl_dense_c257.hsaco").read_bytes()
+    data = _sealed_object("iq4_nl_m1", rocm_root)
+    dense_data = _sealed_object("iq4_nl_dense_c257", rocm_root)
     verify_object(data)
     verify_dense_object(dense_data)
     _write_header(directory / "iq4nl_object.h", "iq4nl_object", data)
     _write_header(directory / "iq4nl_dense_object.h", "iq4nl_dense_object", dense_data)
-    build_planes_object(directory)
-    print("IQ4_NL routed HSACO SHA256:", digest, flush=True)
+    build_planes_object(directory, rocm_root)
+    print("IQ4_NL routed HSACO SHA256:", hashlib.sha256(data).hexdigest(), flush=True)
     print(
         "IQ4_NL dense HSACO SHA256:",
         hashlib.sha256(dense_data).hexdigest(),

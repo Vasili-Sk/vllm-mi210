@@ -24,6 +24,52 @@ def clean_roots(monkeypatch):
         monkeypatch.delenv(name, raising=False)
 
 
+@pytest.fixture(scope="session")
+def sealed():
+    """Rebuild every sealed payload once. Requires the ROCm device toolchain."""
+    try:
+        rocm = build.resolve_rocm_root()
+    except RuntimeError as exc:
+        pytest.skip(str(exc))
+    if not (rocm / "bin" / "hipcc").exists():
+        pytest.skip(f"no device toolchain under {rocm}")
+    sb = build._load_sealed_build()
+    return {name: sb.build_object(name) for name in sb.PIPELINES}
+
+
+def _flip_text(data: bytes) -> bytearray:
+    """Flip one bit inside the .text payload of a code object."""
+    out = bytearray(data)
+    _, named, _ = build._planes_sections(bytes(out))
+    out[named[b".text"][1][4] + 8] ^= 1
+    return out
+
+
+def test_sealed_sources_rebuild_the_verified_payloads(sealed):
+    """Each promoted pipeline reproduces the verified .text payload."""
+    sb = build._load_sealed_build()
+    for name, data in sealed.items():
+        text = sb._text_section(data)
+        assert len(text) == sb.PIPELINES[name]["text_size"], name
+        assert build.hashlib.sha256(text).hexdigest() == sb.PIPELINES[name]["text_sha256"], name
+
+
+def test_object_package_must_carry_the_verified_payload(monkeypatch, tmp_path, sealed):
+    """CDNA2_OBJECT_DIR may supply an object, but only the promoted payload."""
+    bad = _flip_text(sealed["iq4_nl_m1_ed2sw"])
+    (tmp_path / "iq4_nl_m1_ed2sw.hsaco").write_bytes(bytes(bad))
+    monkeypatch.setenv("CDNA2_OBJECT_DIR", str(tmp_path))
+    with pytest.raises(RuntimeError, match="not the promoted payload"):
+        build._sealed_object("iq4_nl_m1_ed2sw")
+
+
+def test_object_package_is_accepted_and_gated(monkeypatch, tmp_path, sealed):
+    """A matching object from the package is used instead of a rebuild."""
+    (tmp_path / "iq4_nl_m1_ed2sw.hsaco").write_bytes(sealed["iq4_nl_m1_ed2sw"])
+    monkeypatch.setenv("CDNA2_OBJECT_DIR", str(tmp_path))
+    assert build._sealed_object("iq4_nl_m1_ed2sw") == sealed["iq4_nl_m1_ed2sw"]
+
+
 def test_setup_rocm_builds_consumer_by_default(monkeypatch, tmp_path, clean_roots):
     """Every ROCm build must compile and package the strict consumer."""
     import setuptools
@@ -185,40 +231,33 @@ def test_equivalent_root_symlinks(monkeypatch, tmp_path, clean_roots):
     assert build.resolve_rocm_root(tmp_path) == tmp_path
 
 
-def test_shipped_object_gate_fails_closed(monkeypatch, tmp_path, clean_roots):
-    """A shipped code object that is not the verified object is refused."""
-    monkeypatch.setattr(build, "PLANES_OBJECT_SHA", "0" * 64)
-    with pytest.raises(RuntimeError, match="ED2sw shipped object is not"):
-        build.build_planes_object(tmp_path)
+def test_shipped_object_gate_fails_closed(sealed):
+    """A payload that is not the verified object is refused."""
+    with pytest.raises(RuntimeError, match="dense payload changed"):
+        build.verify_dense_object(bytes(_flip_text(sealed["iq4_nl_dense_c257"])))
 
 
-def test_planes_body_corruption_rejects():
+def test_planes_body_corruption_rejects(sealed):
     """The structural body check binds the executed ED2sw payload."""
-    source_root = Path(build.__file__).parent / "vllm_gguf_plugin/csrc/gguf"
-    data = bytearray((source_root / build.PLANES_OBJECT_NAME).read_bytes())
-    # flip one bit inside the .text payload; the .text SHA check must fire
-    _, text_section = build._planes_sections(bytes(data))[1][b".text"]
-    data[text_section[4] + 8] ^= 1
     with pytest.raises(RuntimeError, match="ED2sw .text changed"):
+        build.verify_planes_object(bytes(_flip_text(sealed["iq4_nl_m1_ed2sw"])))
         build.verify_planes_object(bytes(data))
 
 
 @pytest.fixture(scope="module")
 def object_directory(tmp_path_factory):
-    """Packaging the shipped, verified objects is the positive control; no GPU."""
+    """Rebuild and package every object; the positive control for the gates."""
     return build.build_object(tmp_path_factory.mktemp("object"))
 
 
-@pytest.fixture(scope="module")
-def object_bytes():
-    source_root = Path(build.__file__).parent / "vllm_gguf_plugin/csrc/gguf"
-    return (source_root / "iq4_nl_m1.hsaco").read_bytes()
+@pytest.fixture(scope="session")
+def object_bytes(sealed):
+    return sealed["iq4_nl_m1"]
 
 
 @pytest.fixture(scope="module")
-def dense_object_bytes():
-    source_root = Path(build.__file__).parent / "vllm_gguf_plugin/csrc/gguf"
-    return (source_root / "iq4_nl_dense_c257.hsaco").read_bytes()
+def dense_object_bytes(sealed):
+    return sealed["iq4_nl_dense_c257"]
 
 
 def test_rebuilt_object_passes(object_bytes):
@@ -227,9 +266,11 @@ def test_rebuilt_object_passes(object_bytes):
 
 def test_rebuilt_dense_object_is_promoted_artifact(dense_object_bytes):
     build.verify_dense_object(dense_object_bytes)
-    assert (
-        build.hashlib.sha256(dense_object_bytes).hexdigest() == build.DENSE_OBJECT_SHA
-    )
+    sb = build._load_sealed_build()
+    text = sb._text_section(dense_object_bytes)
+    assert build.hashlib.sha256(text).hexdigest() == sb.PIPELINES["iq4_nl_dense_c257"][
+        "text_sha256"
+    ]
 
 
 def test_dense_headers_are_generated(object_directory):
@@ -401,26 +442,34 @@ def test_descriptor_entry_offset_rejects(object_bytes):
         build.verify_object(bytes(data))
 
 
-def test_source_mismatch_fails_closed(monkeypatch, tmp_path, clean_roots):
-    monkeypatch.setattr(build, "SOURCE_SHA", "0" * 64)
-    with pytest.raises(RuntimeError, match="accepted source changed"):
-        build.build_object(tmp_path)
+def test_source_mismatch_fails_closed(monkeypatch):
+    """A sealed source that is not in the tree stops the build."""
+    sb = build._load_sealed_build()
+    monkeypatch.setitem(sb.PIPELINES["iq4_nl_m1"], "source", sb.HERE / "no_such_source.cu")
+    with pytest.raises(RuntimeError, match="missing"):
+        sb.build_object("iq4_nl_m1")
 
 
-def test_routed_object_gate_fails_closed(monkeypatch, tmp_path, clean_roots):
-    monkeypatch.setattr(build, "OBJECT_SHA", "0" * 64)
-    with pytest.raises(RuntimeError, match="routed object is not the accepted"):
-        build.build_object(tmp_path)
+def test_sealed_payload_gate_fails_closed(monkeypatch, sealed):
+    """A pipeline whose output is not the verified payload is refused."""
+    sb = build._load_sealed_build()
+    monkeypatch.setitem(sb.PIPELINES["q8_0_gatefused_q326"], "text_sha256", "0" * 64)
+    with pytest.raises(RuntimeError, match="do not ship this build"):
+        sb.build_object("q8_0_gatefused_q326")
 
 
-def test_dense_object_gate_fails_closed(monkeypatch, tmp_path, clean_roots):
-    monkeypatch.setattr(build, "DENSE_OBJECT_SHA", "0" * 64)
-    with pytest.raises(RuntimeError, match="dense artifact changed"):
-        build.build_object(tmp_path)
+def test_routed_object_gate_fails_closed(sealed):
+    """The routed gate is the executed payload, not a file hash."""
+    with pytest.raises(RuntimeError, match="IQ4_NL executed body changed"):
+        build.verify_object(bytes(_flip_text(sealed["iq4_nl_m1"])))
+
+
+def test_dense_object_gate_fails_closed(sealed):
+    """A truncated dense object is refused."""
+    with pytest.raises(RuntimeError, match="dense payload changed|truncated|ELF"):
+        build.verify_dense_object(sealed["iq4_nl_dense_c257"][:4096])
 
 
 def test_dense_artifact_corruption_rejects(dense_object_bytes):
-    data = bytearray(dense_object_bytes)
-    data[len(data) // 2] ^= 1
-    with pytest.raises(RuntimeError, match="dense artifact changed"):
-        build.verify_dense_object(bytes(data))
+    with pytest.raises(RuntimeError, match="dense payload changed"):
+        build.verify_dense_object(bytes(_flip_text(dense_object_bytes)))
