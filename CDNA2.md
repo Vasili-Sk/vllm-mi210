@@ -80,12 +80,29 @@ rebuilt on the build machine, from a source in this tree, by
 | `q8_0_gatefused_q326` | `sealed/sources/q8_0_gatefused_q326.cu` | compile with the star arm defines, link `--build-id=none` |
 
 Why an assembly pass exists: clang/LLVM exposes no cache-policy builtin and no
-gfx90a target feature for `glc`/`slc` — the builtin is an undeclared identifier
-and `-target-feature help` lists no glc/slc entry. The policy bits (`glc` = bit
-16, `slc` = bit 17) are therefore set as assembler modifiers on the emitted
-assembly and the listing is reassembled. `sealed_build.py` automates that, and a
-patch that matches no instruction fails the build instead of emitting a null
-arm.
+gfx90a target feature for a plain `global_load` / `global_store` — the builtin
+name is an undeclared identifier and `-target-feature help` lists no glc/slc
+entry. The policy bits (`glc` = bit 16, `slc` = bit 17) are therefore set as
+assembler modifiers on the emitted assembly and the listing is reassembled.
+`sealed_build.py` automates that, and a patch that matches no instruction fails
+the build instead of emitting a null arm.
+
+A source-level route exists for **buffer** accesses: the raw-buffer builtins take
+a constant policy argument (`1` = glc, `2` = slc, `3` = both), measured on this
+toolchain:
+
+```c
+__amdgpu_buffer_rsrc_t r = __builtin_amdgcn_make_buffer_rsrc(p, 4, 0xFFFFFFFFull, 0);
+u32x4 v = __builtin_amdgcn_raw_buffer_load_b128(r, off, 0, 2);  // buffer_load_dwordx4 … slc
+__builtin_amdgcn_raw_buffer_store_b16(v.x, r, off, 0, 1);       // buffer_store_short … glc
+```
+
+That is not a drop-in for the promoted objects: they stream the code plane with
+`global_load_dwordx4` and store with `global_store_short_d16_hi`. Buffer
+accesses take an SGPR resource descriptor and a 32-bit offset, so the machine
+code, the register allocation and the schedule all change. A buffer-builtin arm
+is a new kernel: it must be measured against the star and verified before it can
+replace it. New kernels should use the builtins and carry no patch step.
 
 The gate is the executed payload: `.text` size and SHA256, the kernel symbol,
 and for ED2sw also the body SHA and the resource record. The whole-file SHA of

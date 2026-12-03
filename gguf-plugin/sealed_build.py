@@ -12,16 +12,26 @@ Each pipeline is the promoted campaign pipeline, command for command:
                       three prepass editors (pkmin, and, minreduce).
   iq4_nl_m1_ed2sw     Q505: compile, rename the ED2 body, then the cache-policy
                       editors (slc on the code-plane loads, glc on the store).
-                      clang/LLVM exposes no cache-policy builtin or target
-                      feature on gfx90a, so the policy bits (glc = bit 16,
-                      slc = bit 17) are set as assembler modifiers on the
-                      emitted assembly and the listing is reassembled.
+                      No clang builtin or gfx90a target feature sets a policy bit
+                      on a plain global load or store, so the bits (glc = bit 16,
+                      slc = bit 17) are applied as assembler modifiers on the
+                      emitted assembly and reassembled. The raw-buffer builtins
+                      DO take a policy constant (1 = glc, 2 = slc, 3 = both), but
+                      switching this kernel from global to buffer addressing
+                      changes the machine code, so that is a new arm to measure,
+                      not a way to reproduce the verified object.
   q8_0_gatefused_q326 Q326: compile with the star arm defines, link with
                       --build-id=none.
 
 The whole-file SHA of an object is NOT reproducible (linker build-id and
 symbol-table metadata differ between runs and toolchain builds), so no gate in
 this module uses it. The `.text` payload is what executes and what is verified.
+
+Verified on this toolchain (ROCm 7.2.1 clang, gfx90a):
+  __builtin_amdgcn_raw_buffer_load_b128(r, off, 0, 2) -> buffer_load_dwordx4 slc
+  __builtin_amdgcn_raw_buffer_store_b16(v, r, off, 0, 1) -> buffer_store_short glc
+  __builtin_amdgcn_global_load_dwordx4_p0v4u32        -> undeclared identifier
+  clang -cc1 -target-cpu gfx90a -target-feature help  -> no glc/slc entry
 """
 
 from __future__ import annotations
